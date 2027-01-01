@@ -14,13 +14,13 @@ set -eu
 # Upstream repository and the pinned commits. To move to another commit,
 # change it here and run the script.
 LMDB_URL=https://github.com/openldap/openldap
-# mdb.RE/0.9: the LMDB_0.9.37 release. It is 0.9.36 plus ITS#10615,
-# ITS#10642 and ITS#10643, then the release itself, that is the version
-# and the man pages.
-LMDB09_COMMIT=ff3f48f7ba57ed482567ed23b0019c5eabada293
-# mdb.RE/1.0: the LMDB_1.0.3 release. It is 1.0.2 plus the same fixes,
+# mdb.RE/0.9: the LMDB_0.9.38 release. It is 0.9.37 plus ITS#10655
+# (mdb_txn_commit2), then the release itself, that is the version and the
+# man pages.
+LMDB09_COMMIT=ddfd2e0c384b539ca9ee6734bacc99eb3539ce5e
+# mdb.RE/1.0: the LMDB_1.0.4 release. It is 1.0.3 plus the same change,
 # then the release itself. See interop/README.md.
-LMDB10_COMMIT=d4dc8e21ddbcb0c3d6a53b3c19c87559fad2b402
+LMDB10_COMMIT=a2a8fb6c51ecbabae051ed2bf0c0230cc3bf9e5a
 
 # Files of libraries/liblmdb taken at each commit. The 1.0 list is what
 # interop/build.rs builds (LMDB10_LIB_FILES and UPSTREAM10_PROGRAMS).

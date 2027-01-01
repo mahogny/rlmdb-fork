@@ -30,7 +30,7 @@
 //! **What the case does with C LMDB 0.9** ([`C`]), where C does not crash
 //! or read freed memory: the same as rlmdb, or other given lines. Where C
 //! crashes there is no oracle, and the entry pins rlmdb's own result.
-//! `DETAILS.md` lists those cases under "Differences from C LMDB 0.9.37".
+//! `DETAILS.md` lists those cases under "Differences from C LMDB 0.9.38".
 //!
 //! # Sanitizer runs
 //!
@@ -76,7 +76,7 @@ enum Rlmdb {
     Omitted(&'static str),
 }
 
-/// What a case does with C LMDB 0.9.37.
+/// What a case does with C LMDB 0.9.38.
 #[derive(Debug, Clone, Copy)]
 enum C {
     /// Prints what the Rust library prints.

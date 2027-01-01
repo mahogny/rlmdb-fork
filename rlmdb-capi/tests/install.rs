@@ -302,7 +302,7 @@ fn installed_libraries_and_the_stubs_standing_in_for_c() {
     let exe09 = exe_dir.join("whoami-c09");
     whoami(&exe09, &[&c_src()], &c09, "lmdb");
     let (line, format) = run(&exe09, "install-c09", &[(path, &c09)]);
-    assert!(line.starts_with("0.9.37 LMDB 0.9.37"), "{line}");
+    assert!(line.starts_with("0.9.38 LMDB 0.9.38"), "{line}");
     assert_eq!(format, Some(rlmdb::Format::V09));
     let (line, format) = run(&exe09, "install-c09-on-stub", &[(path, &v09)]);
     assert!(line.starts_with("0.9.85 LMDB 0.9.85: (rlmdb "), "{line}");
@@ -322,7 +322,7 @@ fn installed_libraries_and_the_stubs_standing_in_for_c() {
     let exe10 = exe_dir.join("whoami-c10");
     whoami(&exe10, &[&c10_src()], &c10, "lmdb");
     let (line, format) = run(&exe10, "install-c10", &[(path, &c10)]);
-    assert!(line.starts_with("1.0.3 LMDB 1.0.3"), "{line}");
+    assert!(line.starts_with("1.0.4 LMDB 1.0.4"), "{line}");
     assert_eq!(format, Some(rlmdb::Format::V10));
     let (line, format) = run(&exe10, "install-c10-on-stub", &[(path, &v10)]);
     assert!(line.starts_with("1.0.85 LMDB 1.0.85: (rlmdb "), "{line}");

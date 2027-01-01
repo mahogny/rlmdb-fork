@@ -27,7 +27,7 @@ From LMDB 1.0 it has the data file (below), two-phase commit and
 `MDB_PREVSNAPSHOT`, for files of either format, and incremental backups,
 for 1.0 files.
 
-`rlmdb-capi`, the C library, has all 56 functions of LMDB 0.9.37's
+`rlmdb-capi`, the C library, has all 57 functions of LMDB 0.9.38's
 `lmdb.h` and the 13 that 1.0 adds. Of those 13, encryption, checksums
 and crypto modules check their arguments as C 1.0 does and return
 `ENOTSUP`. It is built three times:
@@ -142,7 +142,7 @@ method are in [`bench/RESULTS.md`](../bench/RESULTS.md).
 
 ## Testing
 
-The tests build C LMDB 0.9.37 and 1.0.3 from `tests/lmdb-c/` and need a
+The tests build C LMDB 0.9.38 and 1.0.4 from `tests/lmdb-c/` and need a
 C compiler. [`tests/lmdb-c/README.md`](../tests/lmdb-c/README.md) says
 where the sources come from.
 
@@ -176,12 +176,12 @@ rlmdb/            the Rust library
   src/format/     on-disk structures, both formats
   src/os/         unsafe code: maps, locks, mutexes
 rlmdb-capi/       the C API
-  include/        lmdb.h (LMDB 1.0.3) and rlmdb.h
+  include/        lmdb.h (LMDB 1.0.4) and rlmdb.h
   artifacts/      librlmdb and the two stubs
 rlmdb-tools/      the rlmdb_* tools
 interop/          cross-process tests
 bench/            benchmarks against C
-tests/lmdb-c/     C LMDB 0.9.37 and 1.0.3, the reference
+tests/lmdb-c/     C LMDB 0.9.38 and 1.0.4, the reference
 scripts/          check-all.sh, linux-test.sh, install-libs.sh, ...
 ```
 

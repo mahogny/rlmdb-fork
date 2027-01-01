@@ -36,7 +36,7 @@ When a program breaks a rule, one of three things happens:
 The tables have two columns to compare:
 
 - **C LMDB** is what C LMDB does at the time of writing, with LMDB
-  0.9.37.
+  0.9.38.
 - **rlmdb's C API** is what `librlmdb` and both stubs do.
 
 ## Where a program that runs with C LMDB gets an error

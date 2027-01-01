@@ -4,7 +4,7 @@
 //! mdb_drop [-V] [-n] [-d] [-s subdb] dbpath
 //! ```
 //!
-//! LMDB 0.9.37 has no `mdb_drop`. This one follows LMDB's own `mdb_drop.c`
+//! LMDB 0.9.38 has no `mdb_drop`. This one follows LMDB's own `mdb_drop.c`
 //! as first added. That tool later gained `-L` and the 1.0 crypto options
 //! `-m` and `-w`, which have no 0.9 counterpart.
 //!

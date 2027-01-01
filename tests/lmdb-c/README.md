@@ -8,8 +8,8 @@ access. Nothing here is linked into rlmdb's own libraries or tools.
 
 | Directory | Upstream commit | What it is |
 |-----------|-----------------|------------|
-| `0.9/` | `ff3f48f7ba57ed482567ed23b0019c5eabada293` on `mdb.RE/0.9` (tag `LMDB_0.9.37`) | LMDB 0.9.37: 0.9.36 plus ITS#10615, ITS#10642 and ITS#10643 (`mdb.c` as at a69ce88), then the release (version and man pages) |
-| `1.0/` | `d4dc8e21ddbcb0c3d6a53b3c19c87559fad2b402` on `mdb.RE/1.0` (tag `LMDB_1.0.3`) | LMDB 1.0.3: 1.0.2 plus the same fixes (`mdb.c` as at 4865523; the `LMDB_1.0.2` tag still has the DUPSORT page-count bug of ITS#10643, see `interop/README.md`), then the release |
+| `0.9/` | `ddfd2e0c384b539ca9ee6734bacc99eb3539ce5e` on `mdb.RE/0.9` (tag `LMDB_0.9.38`) | LMDB 0.9.38: 0.9.37 plus `mdb_txn_commit2` (ITS#10655), then the release (version and man pages) |
+| `1.0/` | `a2a8fb6c51ecbabae051ed2bf0c0230cc3bf9e5a` on `mdb.RE/1.0` (tag `LMDB_1.0.4`) | LMDB 1.0.4: 1.0.3 plus the same change (1.0.3 is 1.0.2 plus ITS#10642 and ITS#10643; the `LMDB_1.0.2` tag still has the DUPSORT page-count bug of ITS#10643, see `interop/README.md`), then the release |
 
 Both commits are in the upstream repository, OpenLDAP's, mirrored at
 <https://github.com/openldap/openldap> (the files are in its
@@ -17,6 +17,24 @@ Both commits are in the upstream repository, OpenLDAP's, mirrored at
 lags behind it), not in this one. Where the documentation of this
 repository cites an upstream commit (`ff3f48f`, `a69ce88`, `d4dc8e2`, `4865523`,
 `e4cf950`, ...), it means that repository.
+
+## Line numbers
+
+Where this repository cites a line of `mdb.c`, the number is that of
+LMDB 0.9.37 or 1.0.3, except where the text says otherwise (row 87 of
+`KNOWN_C_BUGS.md`). The vendored
+files are one release newer. Add to the cited number:
+
+| Cited line | 0.9.38 | 1.0.4 |
+|---|---|---|
+| up to 1228 | 0 | 0 |
+| 1229 to 1543 | 3 | 0 |
+| 1557 to 3786 | 3 | 2 |
+| 3787 to 3794 | 4 | 2 |
+| 3795 to 4404 | 12 | 2 |
+| 4405 to 4647 | 12 | 6 |
+| 4648 to 4657 | 12 | 7 |
+| from 4664 | 12 | 13 |
 
 ## Contents
 

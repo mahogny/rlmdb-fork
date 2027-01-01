@@ -7,7 +7,7 @@
  *
  * The program is built twice: against the C library and against the Rust
  * library with -DLMDB_RUST. The C library is the oracle: every
- * expectation below must hold for C LMDB 0.9.37.
+ * expectation below must hold for C LMDB 0.9.38.
  *
  * GAP() marks C behaviour that the Rust implementation does not have
  * yet. In the Rust build it reports the gap, and fails if the gap has
@@ -123,9 +123,9 @@ static void test_version(void)
 	int ma = -1, mi = -1, pa = -1;
 	char *s = mdb_version(&ma, &mi, &pa), e[256];
 
-	/* Both builds use the 0.9.37 lmdb.h. C reports the version of the
+	/* Both builds use the 0.9.38 lmdb.h. C reports the version of the
 	 * header at run time. librlmdb reports that of rlmdb (DETAILS.md,
-	 * "Differences from C LMDB 0.9.37"), which capi_version.c checks in
+	 * "Differences from C LMDB 0.9.38"), which capi_version.c checks in
 	 * detail. */
 	CHECK(MDB_VERSION_FULL == MDB_VERINT(0, 9, 37));
 #ifdef LMDB_RUST

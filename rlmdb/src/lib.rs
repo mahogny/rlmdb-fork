@@ -7,7 +7,7 @@
 //! the same writer lock.
 //!
 //! It is a rewrite, not a binding: no C code is linked. It handles the
-//! files of both C releases, LMDB 0.9 (0.9.37) and LMDB 1.0 (1.0.3), each
+//! files of both C releases, LMDB 0.9 (0.9.38) and LMDB 1.0 (1.0.4), each
 //! with its own lock file ([`Format`]).
 //!
 //! This crate is the engine and its Rust API. Two other crates are built

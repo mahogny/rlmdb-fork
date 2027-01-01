@@ -13,10 +13,10 @@ use crate::consts;
 
 /// The C LMDB release whose data and lock file formats and API the 0.9
 /// format matches (`tests/lmdb-c/0.9`).
-const V09_RELEASE: (i32, i32, i32) = (0, 9, 37);
+const V09_RELEASE: (i32, i32, i32) = (0, 9, 38);
 
 /// The C LMDB release the 1.0 format matches (`mdb.RE/1.0`).
-const V10_RELEASE: (i32, i32, i32) = (1, 0, 3);
+const V10_RELEASE: (i32, i32, i32) = (1, 0, 4);
 
 /// What this build of rlmdb is; see [`version_info`].
 ///
@@ -28,7 +28,7 @@ const V10_RELEASE: (i32, i32, i32) = (1, 0, 3);
 /// line. `librlmdb` and the 1.0 stub put their own `mdb_version` in it.
 ///
 /// ```text
-/// rlmdb 0.0.0 (mdb_version 0.9.85; format 0.9 = LMDB 0.9.37; format 1.0 = LMDB 1.0.3; features: split-freelist)
+/// rlmdb 0.0.0 (mdb_version 0.9.85; format 0.9 = LMDB 0.9.38; format 1.0 = LMDB 1.0.4; features: split-freelist)
 /// ```
 ///
 /// The opt-in features of the build ([`crate::features`]) come last. Each
@@ -51,9 +51,9 @@ pub struct VersionInfo {
     /// field.
     pub lmdb: (i32, i32, i32),
     /// The C LMDB release whose format and API the 0.9 format matches:
-    /// 0.9.37.
+    /// 0.9.38.
     pub v09: (i32, i32, i32),
-    /// The C LMDB release whose format the 1.0 format matches: 1.0.3.
+    /// The C LMDB release whose format the 1.0 format matches: 1.0.4.
     pub v10: (i32, i32, i32),
 }
 
@@ -144,16 +144,16 @@ mod tests {
         assert_eq!(crate_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(v.lmdb, (0, 9, 85));
         assert_eq!(v.lmdb, crate::lmdb_version());
-        assert_eq!(v.v09, (0, 9, 37));
-        assert_eq!(v.v10, (1, 0, 3));
+        assert_eq!(v.v09, (0, 9, 38));
+        assert_eq!(v.v10, (1, 0, 4));
     }
 
     #[test]
     fn display_is_one_line() {
         let v = version_info();
         let expected = format!(
-            "rlmdb {} (mdb_version 0.9.85; format 0.9 = LMDB 0.9.37; \
-             format 1.0 = LMDB 1.0.3; features: split-freelist)",
+            "rlmdb {} (mdb_version 0.9.85; format 0.9 = LMDB 0.9.38; \
+             format 1.0 = LMDB 1.0.4; features: split-freelist)",
             env!("CARGO_PKG_VERSION")
         );
         assert_eq!(v.to_string(), expected);
@@ -165,13 +165,13 @@ mod tests {
         let v = VersionInfo {
             rlmdb: (0, 2, 0),
             lmdb: (0, 9, 85),
-            v09: (0, 9, 37),
-            v10: (1, 0, 3),
+            v09: (0, 9, 38),
+            v10: (1, 0, 4),
         };
         assert_eq!(
             v.to_string(),
-            "rlmdb 0.2.0 (mdb_version 0.9.85; format 0.9 = LMDB 0.9.37; \
-             format 1.0 = LMDB 1.0.3; features: split-freelist)"
+            "rlmdb 0.2.0 (mdb_version 0.9.85; format 0.9 = LMDB 0.9.38; \
+             format 1.0 = LMDB 1.0.4; features: split-freelist)"
         );
     }
 

@@ -252,7 +252,7 @@ Implemented, except the converting copy:
 * `rlmdb::version_info() -> &'static VersionInfo` with `rlmdb` (crate
   version), `lmdb` (what `mdb_version` reports where rlmdb stands in for
   C 0.9, 0.9.85; the C API's `librlmdb` puts its own version there),
-  `v09` and `v10` (the C releases each format matches, 0.9.37 and 1.0.3
+  `v09` and `v10` (the C releases each format matches, 0.9.38 and 1.0.4
   today); `Display` prints the single-line form of §4.4.
 * `Environment::copy_to(.., CopyFormat)`: a compacting copy that re-encodes
   pages in the other format is natural here because rlmdb owns both
@@ -265,7 +265,7 @@ Implemented, except the converting copy:
 
 `rlmdb-capi` ships an unmodified upstream `lmdb.h` and the `mdb_*`
 symbols: at first 0.9.37's, since the owner's decision of 2026-11-03
-(§6) LMDB 1.0.3's, the public API of `librlmdb` (a superset of 0.9's with
+(§6) LMDB 1.0's, the public API of `librlmdb` (a superset of 0.9's with
 the same ABI; programs written for 0.9 compile against 0.9's `lmdb.h` and
 link against the same symbols). New entry points go in a second header
 `include/rlmdb.h`, which compiles after either `lmdb.h` (implemented as
@@ -322,7 +322,7 @@ const char *rlmdb_version_string(void);			/* static, one line */
   The one-line string prints everything a bug report needs:
 
 ```
-rlmdb 0.0.0 (mdb_version 0.0.0; format 0.9 = LMDB 0.9.37; format 1.0 = LMDB 1.0.3; features: split-freelist)
+rlmdb 0.0.0 (mdb_version 0.0.0; format 0.9 = LMDB 0.9.38; format 1.0 = LMDB 1.0.4; features: split-freelist)
 ```
 
   (from `librlmdb`; the stubs say `mdb_version 0.9.85` and `1.0.85`)
@@ -413,7 +413,7 @@ format. Needed:
   container). Since rlmdb has its own repository they are vendored in
   `tests/lmdb-c/1.0`, re-created by `scripts/update-c-sources.sh` from the
   pinned commit, and built where they are; `LMDB10_DIR` points the build
-  at another source directory for experiments. Pin at least 4865523 (d4dc8e2, LMDB 1.0.3, is vendored)
+  at another source directory for experiments. Pin at least 4865523 (a2a8fb6, LMDB 1.0.4, is vendored)
   (`mdb.RE/1.0` after ITS#10642/10643): the `LMDB_1.0.2` tag still has the
   DUPSORT page-count bug, which would otherwise be baked into the oracle.
 * Container builds: `linux-test.sh` bind-mounts the checkout at `/work`;
@@ -550,7 +550,7 @@ the Rust and C peers open without it.
 Later decisions (owner, 2026-11-03), for the three C libraries:
 
 6. The public C API of `librlmdb` is LMDB 1.0's plus rlmdb's own
-   functions: `include/lmdb.h` is the pristine 1.0.3 header, `rlmdb.h`
+   functions: `include/lmdb.h` is the pristine 1.0.4 header, `rlmdb.h`
    holds only the `rlmdb_*` functions and compiles after either `lmdb.h`.
    (§4.4)
 7. `librlmdb` reports rlmdb's own version from `mdb_version`, as programs

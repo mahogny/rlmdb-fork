@@ -121,7 +121,7 @@ A feature can change its default over the releases of rlmdb:
 The version line names the features that a library knows:
 
 ```text
-rlmdb 0.0.0 (mdb_version 0.0.0; format 0.9 = LMDB 0.9.37; format 1.0 = LMDB 1.0.3; features: split-freelist)
+rlmdb 0.0.0 (mdb_version 0.0.0; format 0.9 = LMDB 0.9.38; format 1.0 = LMDB 1.0.4; features: split-freelist)
 ```
 
 A `*` after a name means on by default, a `!` means always on. A C

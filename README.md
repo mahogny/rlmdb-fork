@@ -109,7 +109,7 @@ scripts/check-all.sh     # fmt, clippy, docs, host and Linux tests
 scripts/sanitizer-test.sh   # the C API's tests under ASan and TSan, in the container
 ```
 
-The tests build C LMDB 0.9.37 and 1.0 from `tests/lmdb-c/` and check Rust against them.
+The tests build C LMDB 0.9.38 and 1.0 from `tests/lmdb-c/` and check Rust against them.
 
 ## Documents
 

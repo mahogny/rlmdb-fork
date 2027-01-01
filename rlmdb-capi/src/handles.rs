@@ -422,12 +422,14 @@ pub(crate) enum TxnState {
     /// The calls that check `MDB_TXN_BLOCKED` return `MDB_BAD_TXN` after
     /// their handle checks. A second prepare returns `MDB_TXN_PENDING`.
     Prepared(ErasedPreparedTxn),
-    /// A write transaction that `mdb_txn_prepare` ended. The value says
-    /// how:
+    /// A write transaction that has ended while its handle stays allocated.
+    /// `mdb_txn_prepare` does this, and a failed `mdb_txn_commit2` with
+    /// `MDB_TXN_KEEP`. The value says how it ended:
     ///
     /// * `true` if the transaction had nothing to write. This is C's empty
     ///   commit. `mdb_txn_commit` returns 0, see `KNOWN_C_BUGS.md` row 61.
-    /// * `false` if the prepare failed and aborted the transaction.
+    /// * `false` if the prepare or the commit failed, which aborted the
+    ///   transaction.
     ///   `mdb_txn_commit` returns `MDB_BAD_TXN`.
     ///
     /// Every handle check fails with `EINVAL`, and the calls that check no
@@ -833,22 +835,45 @@ impl MDB_txn {
         }
     }
 
-    /// Commits a write transaction or ends a read transaction, for
-    /// `mdb_txn_commit`. The handle is freed either way.
-    ///
-    /// C frees the handle also when the commit fails. The transaction is
-    /// aborted then.
-    ///
-    /// An active child is committed first. If that fails, this
-    /// transaction is aborted.
+    /// [`MDB_txn::commit`] that always frees the handle, for
+    /// `mdb_txn_commit`.
     ///
     /// # Safety
     ///
     /// `p` is a live handle from `mdb_txn_begin`. It is invalid afterwards.
     pub(crate) unsafe fn commit_and_free(p: *mut MDB_txn) -> c_int {
         // SAFETY: per this function's contract.
+        unsafe { MDB_txn::commit(p, false) }
+    }
+
+    /// Commits a write transaction or ends a read transaction, for
+    /// `mdb_txn_commit` and `mdb_txn_commit2`.
+    ///
+    /// A commit that fails aborts the transaction. Without `keep` the
+    /// handle is freed in any case, as in C.
+    ///
+    /// With `keep` (C's `MDB_TXN_KEEP`) the handle of a failed commit stays
+    /// allocated, in the state [`TxnState::WriteEnded`]. Its cursors stay
+    /// bound to it, so that the program may still close them. A nested
+    /// transaction stays the child of its parent. `mdb_txn_abort` frees
+    /// all of this.
+    ///
+    /// An active child is committed first. If that fails, this
+    /// transaction is aborted.
+    ///
+    /// # Safety
+    ///
+    /// `p` is a live handle from `mdb_txn_begin`. It is invalid afterwards,
+    /// unless `keep` is set and the commit failed.
+    pub(crate) unsafe fn commit(p: *mut MDB_txn, keep: bool) -> c_int {
+        // SAFETY: per this function's contract.
         let txn = unsafe { &*p };
         if txn.of_other_thread() {
+            if keep {
+                // The program must abort the transaction after this error.
+                // Only its own thread can, so it stays open for that.
+                return WRITE_TXN_OF_OTHER_THREAD;
+            }
             // SAFETY: per this function's contract.
             unsafe { MDB_txn::end_on_other_thread(p) };
             return WRITE_TXN_OF_OTHER_THREAD;
@@ -859,12 +884,19 @@ impl MDB_txn {
             // SAFETY: the active child is a live handle.
             let rc = unsafe { MDB_txn::commit_and_free(child) };
             if rc != crate::SUCCESS {
-                // SAFETY: per this function's contract.
-                unsafe { MDB_txn::end_and_free(p) };
+                if keep {
+                    txn.release_cursors(false);
+                    let state = txn.state.replace(TxnState::WriteEnded(false));
+                    drop(state);
+                    txn.forget_writer_thread();
+                } else {
+                    // SAFETY: per this function's contract.
+                    unsafe { MDB_txn::end_and_free(p) };
+                }
                 return rc;
             }
         }
-        txn.release_cursors(true);
+        txn.release_cursors(!keep);
         // Keep the state borrowed while the transaction commits, as every
         // other operation does. The commit calls the main database's
         // comparison function when it writes the records of named
@@ -889,6 +921,14 @@ impl MDB_txn {
         // function, and a call from there that waits for the lock must
         // still see that this thread holds it.
         txn.forget_writer_thread();
+        if keep {
+            if rc != crate::SUCCESS {
+                txn.state.replace(TxnState::WriteEnded(false));
+                return rc;
+            }
+            // The handle is freed after all, and its cursors with it.
+            txn.release_cursors(true);
+        }
         // SAFETY: p came from Box::into_raw in mdb_txn_begin. No reference
         // derived from it outlives this call: the cursors are freed or
         // detached, the child has ended, the transaction has ended, and
@@ -949,13 +989,15 @@ impl MDB_txn {
         drop(unsafe { Box::from_raw(p) });
     }
 
-    /// Prepares the transaction, for `mdb_txn_prepare`. In LMDB 1.0 that
-    /// is `_mdb_txn_commit` with `MDB_TXN_PREPARE`.
+    /// Prepares the transaction, for `mdb_txn_prepare` and for
+    /// `mdb_txn_commit2` with `MDB_TXN_PREPARE`. In LMDB 1.0 that is
+    /// `_mdb_txn_commit` with `MDB_TXN_PREPARE`.
     ///
     /// As in C, some transactions are not prepared:
     ///
     /// * A read-only or nested transaction is committed, and its handle
-    ///   is freed.
+    ///   is freed. `keep` applies to that commit, see
+    ///   [`MDB_txn::commit`].
     /// * A prepared transaction returns `MDB_TXN_PENDING`.
     /// * A transaction that the prepare ended returns `MDB_BAD_TXN`.
     ///
@@ -979,8 +1021,9 @@ impl MDB_txn {
     /// # Safety
     ///
     /// `p` is a live handle from `mdb_txn_begin`. It is invalid afterwards
-    /// if the transaction was read-only or nested.
-    pub(crate) unsafe fn prepare(p: *mut MDB_txn) -> c_int {
+    /// if the transaction was read-only or nested, unless `keep` is set and
+    /// its commit failed.
+    pub(crate) unsafe fn prepare(p: *mut MDB_txn, keep: bool) -> c_int {
         // SAFETY: per this function's contract.
         let txn = unsafe { &*p };
         if txn.of_other_thread() {
@@ -992,7 +1035,7 @@ impl MDB_txn {
         txn.assert_not_in_use("mdb_txn_prepare");
         if !txn.write || !txn.parent.is_null() {
             // SAFETY: per this function's contract.
-            return unsafe { MDB_txn::commit_and_free(p) };
+            return unsafe { MDB_txn::commit(p, keep) };
         }
         match &*txn.state.borrow() {
             TxnState::Prepared(_) => return rlmdb::MdbError::TxnPending.to_err_code(),

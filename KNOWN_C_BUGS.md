@@ -1,8 +1,8 @@
 # Known bugs and quirks in C LMDB, and what rlmdb does
 
-This file lists the bugs and quirks of C LMDB 0.9.37 that rlmdb knows of.
+This file lists the bugs and quirks of C LMDB 0.9.38 that rlmdb knows of.
 For each one it says what rlmdb does instead. The last section,
-[LMDB 1.0](#lmdb-10), lists what differs in LMDB 1.0.3.
+[LMDB 1.0](#lmdb-10), lists what differs in LMDB 1.0.4.
 
 The policy is in `DESIGN.md`. Plain bugs are not reimplemented. But every
 deviation must keep C and Rust processes interoperable on the same
@@ -117,6 +117,8 @@ leave the rest to the section.
 | [84](#row-84) | 1.0 `mdb_freelist_save` | With `MDB_WRITEMAP`, loose pages can abort the process. | Frees them as usual. | None on the files |
 | [85](#row-85) | 1.0 `mdb_env_write_meta` | With `MDB_WRITEMAP`, commits of small pages fail. | Aligns `msync` to the OS page. | None on the files |
 | [86](#row-86) | 0.9 `MDB_WRITEMAP` on Windows | A synced commit may not be durable yet. | Flushes the file. | None |
+| [87](#row-87) | `mdb_txn_commit2` | A failed nested commit can free the handle despite `MDB_TXN_KEEP`. | Keeps it. | None |
+| [88](#row-88) | `mdb_txn_commit2` in `lmdb.h` | Says that a failed commit always keeps the handle. | Does what C's code does. | None |
 
 ## Details
 
@@ -3560,12 +3562,57 @@ in both formats (`write_meta_mapped` in `core/commit.rs`). With
 **Interop impact.** None. The same bytes reach the file. Only the moment
 when they are durable differs.
 
+<a id="row-87"></a>
+### Row 87: `MDB_TXN_KEEP` does not always keep a nested transaction
+
+**Where in C.** `mdb.c`, `_mdb_txn_commit`, the branch for a nested
+transaction (0.9.38 line 3724, 1.0.4 line 4566).
+
+**What C does.** With `MDB_TXN_KEEP`, a program must call `mdb_txn_abort`
+after a failed `mdb_txn_commit2`. In one case the failed commit has
+already freed the transaction, and the abort then uses freed memory.
+
+This is how it happens:
+
+* Parent and child have both spilled pages.
+* The commit of the child appends its spill list to that of the parent.
+  `mdb_midl_append_list` fails if it cannot allocate memory.
+* The commit marks the parent as failed and goes on. It frees the child
+  and returns `ENOMEM`. It does not pass `fail:`, the only place that
+  looks at the flag.
+
+This was reproduced with both releases: with a small `MDB_IDL_LOGN`, a
+`realloc` that fails, and AddressSanitizer, which reports a
+heap-use-after-free in `_mdb_txn_abort`.
+
+**What rlmdb does.** A failed commit with the flag always keeps the
+handle, for `mdb_txn_abort` to free.
+
+**Interop impact.** None.
+
+<a id="row-88"></a>
+### Row 88: `lmdb.h` promises a handle that `mdb_txn_commit2` frees
+
+**Where in C.** The comment of `mdb_txn_commit2` in `lmdb.h`, both
+releases.
+
+**What C does.** The comment first says that on failure "the transaction
+handle is not freed and must be freed using `mdb_txn_abort`", for every
+call. The code keeps the handle only with `MDB_TXN_KEEP`. A program that
+follows the comment and passes no flags aborts a transaction that was
+freed.
+
+**What rlmdb does.** The same as C's code: without the flag, the handle is
+freed. The header is shipped unmodified.
+
+**Interop impact.** None.
+
 ## LMDB 1.0
 
 rlmdb writes the LMDB 1.0 format (`MDB_DATA_VERSION 3`) the way C 1.0
-does. C 1.0 here is upstream `mdb.RE/1.0` at d4dc8e2, vendored in
-`tests/lmdb-c/1.0`. That commit is the LMDB 1.0.3 release, which is 1.0.2
-plus ITS#10642 and ITS#10643.
+does. C 1.0 here is upstream `mdb.RE/1.0` at a2a8fb6, vendored in
+`tests/lmdb-c/1.0`. That commit is the LMDB 1.0.4 release, which is 1.0.2
+plus ITS#10642, ITS#10643 and ITS#10655.
 
 Two sets of tests check this:
 

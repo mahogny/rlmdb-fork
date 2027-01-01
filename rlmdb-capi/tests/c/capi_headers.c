@@ -39,8 +39,8 @@ static int checks, failures;
 
 typedef void (*any_func)(void);
 
-/* Every function of rlmdb.h, and with LMDB 1.0's lmdb.h the 13 it adds
- * to 0.9's. */
+/* Every function of rlmdb.h, mdb_txn_commit2, the newest function of both
+ * releases, and with LMDB 1.0's lmdb.h the 13 it adds to 0.9's. */
 static const any_func functions[] = {
 	(any_func)rlmdb_version,
 	(any_func)rlmdb_version_string,
@@ -55,6 +55,7 @@ static const any_func functions[] = {
 	(any_func)rlmdb_env_disable_feature,
 	(any_func)rlmdb_env_feature_enabled,
 	(any_func)rlmdb_env_read_environment,
+	(any_func)mdb_txn_commit2,
 #if MDB_VERSION_MAJOR >= 1
 	(any_func)mdb_env_set_pagesize,
 	(any_func)mdb_txn_flags,

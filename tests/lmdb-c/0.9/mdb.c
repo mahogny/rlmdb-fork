@@ -1226,6 +1226,9 @@ struct MDB_txn {
 	unsigned int	mt_dirty_room;
 };
 
+	/** #mdb_txn_commit2() flags */
+#define MDB_TXN_COMMIT_FLAGS	(MDB_TXN_KEEP)
+
 /** Enough space for 2^32 nodes with minimum of 2 keys per node. I.e., plenty.
  * At 4 keys per node, enough for 2^64 nodes, so there's probably no need to
  * raise this on a 64 bit machine.
@@ -3559,7 +3562,7 @@ done:
 }
 
 static int
-_mdb_txn_commit(MDB_txn *txn)
+_mdb_txn_commit(MDB_txn *txn, int flag)
 {
 	int		rc;
 	unsigned int i, end_mode;
@@ -3572,7 +3575,7 @@ _mdb_txn_commit(MDB_txn *txn)
 	end_mode = MDB_END_EMPTY_COMMIT|MDB_END_UPDATE|MDB_END_SLOT|MDB_END_FREE;
 
 	if (txn->mt_child) {
-		rc = _mdb_txn_commit(txn->mt_child);
+		rc = _mdb_txn_commit(txn->mt_child, 0);
 		if (rc)
 			goto fail;
 	}
@@ -3783,7 +3786,8 @@ done:
 	return MDB_SUCCESS;
 
 fail:
-	_mdb_txn_abort(txn);
+	if (!F_ISSET(flag, MDB_TXN_KEEP))
+		_mdb_txn_abort(txn);
 	return rc;
 }
 
@@ -3791,7 +3795,15 @@ int
 mdb_txn_commit(MDB_txn *txn)
 {
 	MDB_TRACE(("%p", txn));
-	return _mdb_txn_commit(txn);
+	return _mdb_txn_commit(txn, 0);
+}
+
+int
+mdb_txn_commit2(MDB_txn *txn, unsigned int flags)
+{
+	MDB_TRACE(("%p %u", txn, flags));
+	flags &= MDB_TXN_COMMIT_FLAGS;
+	return _mdb_txn_commit(txn, flags);
 }
 
 /** Read the environment parameters of a DB environment before

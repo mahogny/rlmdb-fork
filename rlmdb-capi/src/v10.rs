@@ -192,7 +192,7 @@ pub unsafe extern "C" fn mdb_txn_prepare(txn: *mut MDB_txn) -> c_int {
     }
     // SAFETY: txn is a live handle (lmdb.h). A read-only or nested one is
     // freed, as mdb_txn_commit frees it.
-    unsafe { MDB_txn::prepare(txn) }
+    unsafe { MDB_txn::prepare(txn, false) }
 }
 
 /// `mdb_env_rollback` (two-phase commit, C 1.0 `mdb.c` line 4668): undo

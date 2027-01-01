@@ -55,7 +55,7 @@ fn api_functions() -> BTreeSet<String> {
     let rlmdb_h = crate_dir().join("include/rlmdb.h");
     let ours_mdb = set(header_functions(&rlmdb_h, "mdb_"));
     let ours = set(header_functions(&rlmdb_h, "rlmdb_"));
-    assert_eq!(h09.len(), 56, "{h09:?}");
+    assert_eq!(h09.len(), 57, "{h09:?}");
     assert!(h09.is_subset(&h10), "{:?}", h09.difference(&h10));
     let added: BTreeSet<String> = h10.difference(&h09).cloned().collect();
     assert_eq!(added.len(), 13, "{added:?}");

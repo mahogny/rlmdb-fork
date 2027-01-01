@@ -516,7 +516,7 @@ pub fn assert_same(tool: &str, argv: &[Vec<u8>], stdin: &[u8], cwd: &Path) -> Ru
 /// between the tools. The other is the usage lines of [`USAGE_DIFFS`].
 ///
 /// The C tools print the `MDB_VERSION_STRING` of
-/// `tests/lmdb-c/0.9/lmdb.h` (`LMDB 0.9.37: (<date>)`). The Rust tools
+/// `tests/lmdb-c/0.9/lmdb.h` (`LMDB 0.9.38: (<date>)`). The Rust tools
 /// print the string that the `mdb_version` of rlmdb returns
 /// (`LMDB 0.9.85: (rlmdb <version>)`).
 pub fn version_line(imp: Impl) -> Vec<u8> {

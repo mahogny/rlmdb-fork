@@ -1,6 +1,6 @@
 //! `mdb_copy` and `mdb_drop`: the Rust tools against the C ones. For
 //! `mdb_drop` the C tool is the first `mdb_drop.c` of LMDB, built against
-//! the 0.9.37 library, see `tests/c/mdb_drop.c`.
+//! the 0.9.38 library, see `tests/c/mdb_drop.c`.
 //!
 //! Copies must be byte-identical to C's, and the C tools must read them
 //! back exactly like the source. Drops must leave the environment exactly

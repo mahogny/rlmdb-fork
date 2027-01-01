@@ -2,7 +2,7 @@
 
 This repository holds `rlmdb`, a rewrite of LMDB 0.9 in Rust that is
 binary compatible with the C library in `tests/lmdb-c/0.9` (the reference
-is whatever that tree holds; 0.9.37 at the time of writing), and that also
+is whatever that tree holds; 0.9.38 at the time of writing), and that also
 reads and writes the data file of LMDB 1.0 (the reference is the pinned
 upstream `mdb.RE/1.0` commit vendored in `tests/lmdb-c/1.0`; see
 `tests/lmdb-c/README.md`). This file lists the rules that every change
@@ -141,7 +141,7 @@ deferred until the core has been validated through the C API.
   and the profile is a build-time property (`rlmdb-capi/src/profile.rs`:
   no cargo feature, no load-time code).
 * Every artifact exports the full symbol set: every function of LMDB
-  0.9.37's `lmdb.h`, of LMDB 1.0's `lmdb.h` (what rlmdb does not
+  0.9.38's `lmdb.h`, of LMDB 1.0's `lmdb.h` (what rlmdb does not
   implement makes C 1.0's argument checks, then returns `ENOTSUP`) and of
   `rlmdb.h`, with the same flag values and error codes
   (`rlmdb-capi/tests/capi_artifacts.rs` checks the set against the
@@ -160,7 +160,7 @@ deferred until the core has been validated through the C API.
   C's `mdb_*`; like C's, their messages use `argv[0]`, and the tests run
   them under the C names to compare.
 * The public C API of `librlmdb` is LMDB 1.0's plus rlmdb's own
-  functions: `include/lmdb.h` is the pristine LMDB 1.0.3 header (byte for
+  functions: `include/lmdb.h` is the pristine LMDB 1.0.4 header (byte for
   byte `tests/lmdb-c/1.0/lmdb.h` after one comment block;
   `scripts/update-c-sources.sh` writes it and a test compares the two),
   and `include/rlmdb.h` holds only rlmdb's own functions (`rlmdb_*`). It

@@ -4,7 +4,7 @@
  *
  * Companion of capi_read.c, built the same way: against the C library
  * and against the Rust library with -DLMDB_RUST. The C library is the
- * oracle: every expectation below must hold for C LMDB 0.9.37.
+ * oracle: every expectation below must hold for C LMDB 0.9.38.
  *
  * - GAP() marks C behaviour that the Rust implementation does not have
  *   yet.

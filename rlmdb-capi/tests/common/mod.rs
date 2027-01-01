@@ -2,7 +2,7 @@
 //!
 //! # The libraries
 //!
-//! * [`Lib::C`] is the C LMDB 0.9.37 sources in `tests/lmdb-c/0.9`,
+//! * [`Lib::C`] is the C LMDB 0.9.38 sources in `tests/lmdb-c/0.9`,
 //!   compiled here into `liblmdbc.a`. It is the oracle.
 //! * [`Lib::Rust`] is `librlmdb.a`, built by cargo from the `librlmdb`
 //!   package (`artifacts/rlmdb`). Programs get the vendored `lmdb.h` of
@@ -335,7 +335,7 @@ pub fn shared_lib_name(name: &str) -> String {
 /// starting in the first column).
 pub fn lmdb_h_functions() -> Vec<String> {
     let names = header_functions(&c_src().join("lmdb.h"), "mdb_");
-    // 0.9.37 declares 56; a change of style would show here.
+    // 0.9.38 declares 57; a change of style would show here.
     assert!(names.len() > 50, "lmdb.h declares only {names:?}");
     names
 }

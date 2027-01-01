@@ -3,7 +3,7 @@
 //! Its files are `librlmdb.a`, `librlmdb.so` and `librlmdb.dylib`, and
 //! `rlmdb.dll` on Windows.
 //!
-//! It exports every function of LMDB 0.9.37's `lmdb.h`, of LMDB 1.0.3's
+//! It exports every function of LMDB 0.9.38's `lmdb.h`, of LMDB 1.0.4's
 //! `lmdb.h` and of `rlmdb.h`. The functions come from `rlmdb-capi`.
 //!
 //! `mdb_version` reports rlmdb's own version. New environments are LMDB

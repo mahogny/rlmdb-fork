@@ -10,7 +10,7 @@
 //! * [`dump`]: `rlmdb_dump`, C's `mdb_dump` (`mdb_dump.c`),
 //! * [`load`]: `rlmdb_load`, C's `mdb_load` (`mdb_load.c`),
 //! * [`copy`]: `rlmdb_copy`, C's `mdb_copy` (`mdb_copy.c`),
-//! * [`drop`](mod@drop): `rlmdb_drop`, C's `mdb_drop`. 0.9.37 does not
+//! * [`drop`](mod@drop): `rlmdb_drop`, C's `mdb_drop`. 0.9.38 does not
 //!   have that tool, so it is modelled on LMDB 1.0's `mdb_drop.c`.
 //!
 //! The tools behave like the C ones byte for byte:

@@ -2,7 +2,7 @@
 //! operation numbers and format limits.
 //!
 //! Everything here has exactly the value used by `lmdb.h` and `mdb.c`
-//! (version 0.9.37). The C API crate exports these numbers unchanged, and the
+//! (version 0.9.38). The C API crate exports these numbers unchanged, and the
 //! on-disk and lock-file formats depend on several of them, so they must never
 //! be "tidied up".
 
@@ -35,6 +35,12 @@ pub const MDB_NOLOCK: u32 = 0x400000;
 pub const MDB_NORDAHEAD: u32 = 0x800000;
 /// `MDB_NOMEMINIT`: do not zero malloc'd pages (accepted, ignored).
 pub const MDB_NOMEMINIT: u32 = 0x1000000;
+/// `MDB_TXN_KEEP`, a flag of `mdb_txn_commit2`: keep the transaction handle
+/// if the commit fails.
+pub const MDB_TXN_KEEP: u32 = 0x40;
+/// `MDB_TXN_PREPARE` (LMDB 1.0), a flag of `mdb_txn_commit2`: prepare the
+/// transaction, as `mdb_txn_prepare` does.
+pub const MDB_TXN_PREPARE: u32 = 0x80;
 /// `MDB_PREVSNAPSHOT` (LMDB 1.0): open the previous snapshot rather than the
 /// latest one, until the first write transaction commits. It is not part
 /// of 0.9's `lmdb.h`. rlmdb takes it for environments of both formats.
@@ -340,7 +346,7 @@ pub const MDB_VERSION_MAJOR: i32 = 0;
 /// 9, as in 0.9's `lmdb.h`.
 pub const MDB_VERSION_MINOR: i32 = 9;
 /// `MDB_VERSION_PATCH`, as rlmdb's `mdb_version` for LMDB 0.9 reports it:
-/// 85, where the 0.9.37 `lmdb.h` has 37.
+/// 85, where the 0.9.38 `lmdb.h` has 38.
 ///
 /// A patch level above every real 0.9 release lets a program tell rlmdb
 /// from C LMDB. The version still stays in the 0.9 series, which rlmdb is

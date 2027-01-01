@@ -2,7 +2,7 @@
 //! and its error codes.
 //!
 //! It runs against the C library first. That is the oracle: the
-//! expectations hold for C LMDB 0.9.37. Then it runs against the Rust
+//! expectations hold for C LMDB 0.9.38. Then it runs against the Rust
 //! library.
 //!
 //! * Both must report no failures.

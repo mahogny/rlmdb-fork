@@ -4,7 +4,7 @@ This file says what rlmdb promises with respect to C LMDB, on which platforms,
 and which tests check each promise. rlmdb here means the Rust library `rlmdb`
 and the C API (`rlmdb-capi`) and tools (`rlmdb-tools`) built on it.
 
-The reference is C LMDB 0.9.37, in `tests/lmdb-c/0.9`. rlmdb also reads and
+The reference is C LMDB 0.9.38, in `tests/lmdb-c/0.9`. rlmdb also reads and
 writes the data file of LMDB 1.0, the second format it handles. Its promises
 are in [The LMDB 1.0 data file](#the-lmdb-10-data-file).
 
@@ -435,7 +435,7 @@ A Rust writer leaves what a C writer would leave for the same operations:
 * the same free list, page by page,
 * the same spill decisions.
 
-Where C 0.9.37 would leave a corrupt tree or leak pages, Rust writes the
+Where C 0.9.38 would leave a corrupt tree or leak pages, Rust writes the
 correct result instead. C reads it normally. These are rows
 [11](KNOWN_C_BUGS.md#row-11), [14](KNOWN_C_BUGS.md#row-14),
 [15](KNOWN_C_BUGS.md#row-15), [19](KNOWN_C_BUGS.md#row-19),
@@ -784,9 +784,9 @@ see [`rlmdb-tools/README.md`](rlmdb-tools/README.md).
 ## The LMDB 1.0 data file
 
 rlmdb also reads and writes the data file of C LMDB 1.0
-(`MDB_DATA_VERSION 3`). The reference is upstream `mdb.RE/1.0` at d4dc8e2,
-vendored in `tests/lmdb-c/1.0`. That is LMDB 1.0.3: 1.0.2 plus ITS#10642 and
-ITS#10643. How the format differs from 0.9 is in `DESIGN.md`, section "The
+(`MDB_DATA_VERSION 3`). The reference is upstream `mdb.RE/1.0` at a2a8fb6,
+vendored in `tests/lmdb-c/1.0`. That is LMDB 1.0.4: 1.0.2 plus ITS#10642,
+ITS#10643 and ITS#10655. How the format differs from 0.9 is in `DESIGN.md`, section "The
 LMDB 1.0 data file".
 
 ### Format selection
@@ -1129,7 +1129,7 @@ meta page of a commit that split the pages it freed fails, the commit stands
   environments are identical as C sees them. For `-V` the tools print rlmdb's
   version line where C prints its own.
 * `mdb_version` and the version of each library:
-  `rlmdb-capi/tests/c/capi_read.c` (`MDB_VERSION_STRING` and 0.9.37 for C,
+  `rlmdb-capi/tests/c/capi_read.c` (`MDB_VERSION_STRING` and 0.9.38 for C,
   rlmdb's for Rust), `capi_version.c`, `capi_artifacts.rs`, `capi_headers.c`,
   and the unit tests in `rlmdb/src/version.rs`, `rlmdb-capi/src/version.rs`
   and `rlmdb-tools/src/common.rs`. `librlmdb` reports rlmdb's version, the 0.9
@@ -1213,7 +1213,7 @@ meta page of a commit that split the pages it freed fails, the commit stands
 * `rlmdb-capi/src/version.rs`
   `shipped_header_is_the_unmodified_lmdb_1_0_header`,
   `rlmdb-capi/tests/capi_headers.rs`, `capi_artifacts.rs` and
-  `scripts/update-c-sources.sh --check`: `include/lmdb.h` is LMDB 1.0.3's
+  `scripts/update-c-sources.sh --check`: `include/lmdb.h` is LMDB 1.0.4's
   `lmdb.h` after one comment. `rlmdb.h` declares only `rlmdb_*` functions, and
   compiles alone and after either `lmdb.h`, as C and C++. LMDB 1.0's API is
   there with `include` alone.

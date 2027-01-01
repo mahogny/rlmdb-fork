@@ -239,7 +239,7 @@ The layout:
 $LIBDIR/librlmdb.a
 $LIBDIR/librlmdb.so                      (macOS: librlmdb.dylib)
 $LIBDIR/pkgconfig/rlmdb.pc               Cflags: -I${includedir}/rlmdb, Libs: -L${libdir} -lrlmdb
-$INCLUDEDIR/rlmdb/lmdb.h                 (the LMDB 1.0.3 header)
+$INCLUDEDIR/rlmdb/lmdb.h                 (the LMDB 1.0.4 header)
 $INCLUDEDIR/rlmdb/rlmdb.h
 $LIBDIR/rlmdb/lmdb-0.9/liblmdb.so.0      the 0.9 stub (macOS: liblmdb.dylib)
 $LIBDIR/rlmdb/lmdb-0.9/liblmdb.so -> liblmdb.so.0
@@ -295,7 +295,7 @@ These are the ways to do it:
 
 ## Functions
 
-All 56 functions of `lmdb.h` are implemented. The module of `src/` that
+All 57 functions of `lmdb.h` are implemented. The module of `src/` that
 holds them is in parentheses:
 
 * Version and errors (`version`): `mdb_version`, `mdb_strerror`.
@@ -310,8 +310,8 @@ holds them is in parentheses:
 * Copies (`write`): `mdb_env_copy`, `mdb_env_copyfd`, `mdb_env_copy2`,
   `mdb_env_copyfd2`, plain and `MDB_CP_COMPACT`.
 * Transactions (`txn`): `mdb_txn_begin` (read-only, write and nested),
-  `mdb_txn_env`, `mdb_txn_id`, `mdb_txn_commit`, `mdb_txn_abort`,
-  `mdb_txn_reset`, `mdb_txn_renew`.
+  `mdb_txn_env`, `mdb_txn_id`, `mdb_txn_commit`, `mdb_txn_commit2`,
+  `mdb_txn_abort`, `mdb_txn_reset`, `mdb_txn_renew`.
 * Databases (`dbi`): `mdb_dbi_open` (with `MDB_CREATE`), `mdb_stat`,
   `mdb_dbi_flags`, `mdb_dbi_close`, `mdb_set_compare`,
   `mdb_set_dupsort`, `mdb_set_relfunc`, `mdb_set_relctx`, `mdb_cmp`,
@@ -330,7 +330,7 @@ asserting.
 ### LMDB 1.0's functions
 
 LMDB 1.0's `lmdb.h` declares 13 functions that 0.9's lacks.
-`include/lmdb.h` is a copy of `../tests/lmdb-c/1.0/lmdb.h`, LMDB 1.0.3.
+`include/lmdb.h` is a copy of `../tests/lmdb-c/1.0/lmdb.h`, LMDB 1.0.4.
 Every library exports these functions (module `v10`). These rules
 hold:
 
@@ -573,7 +573,7 @@ const char *rlmdb_version_string(void);		/* static, one line */
   fields the library has.
 * `rlmdb_version_string()` returns everything in one line, for logs and
   bug reports. In `librlmdb` that is `rlmdb 0.0.0 (mdb_version 0.0.0;
-  format 0.9 = LMDB 0.9.37; format 1.0 = LMDB 1.0.3; features:
+  format 0.9 = LMDB 0.9.38; format 1.0 = LMDB 1.0.4; features:
   split-freelist)`. The stubs say `mdb_version 0.9.85` and `mdb_version
   1.0.85`.
 * The opt-in features of the library come last in that line. Each name
@@ -589,8 +589,8 @@ are filled from it once, at first use.
 the workspace version, 0.0.0 today. It returns the line of
 `rlmdb_version_string()`. A program links against `librlmdb` explicitly,
 so it is told which rlmdb it runs on, not a C release. The shipped
-`lmdb.h` still says 1.0.3. `MDB_VERSION_*` describe the API the program
-was compiled against, and that is 0.9.37 with 0.9's header.
+`lmdb.h` still says 1.0.4. `MDB_VERSION_*` describe the API the program
+was compiled against, and that is 0.9.38 with 0.9's header.
 
 **The stubs report their C series.**
 
@@ -1019,7 +1019,7 @@ it gave before.
 Read transactions are not bound to a thread (see
 [Read transactions and threads](#diff-read-txn-threads)).
 
-## Differences from C LMDB 0.9.37
+## Differences from C LMDB 0.9.38
 
 Everything not listed here behaves as in C. Values returned in
 `MDB_val`s point into the memory map or the transaction's dirty pages,
@@ -1050,7 +1050,7 @@ The differences are in these groups:
 #### `mdb_version()`
 
 C reports its header's version: 0, 9, 37 and `MDB_VERSION_STRING`,
-`LMDB 0.9.37: (Oct 21, 2026)`. rlmdb reports a version that tells it
+`LMDB 0.9.38: (Dec 04, 2026)`. rlmdb reports a version that tells it
 from C:
 
 * `librlmdb` reports rlmdb's version and the line of
@@ -1064,8 +1064,8 @@ from C:
   0.9 files, and a 1.0 file is `MDB_INVALID`. rlmdb opens LMDB 0.9 and
   1.0 files (see [Data-file formats](#data-file-formats)). New
   environments are 0.9 by default, and 1.0 in the 1.0 stub.
-* <a id="diff-headers"></a>**Headers.** C has 0.9.37's `lmdb.h`. rlmdb
-  has LMDB 1.0.3's `lmdb.h` and `rlmdb.h`. Programs written for 0.9 may
+* <a id="diff-headers"></a>**Headers.** C has 0.9.38's `lmdb.h`. rlmdb
+  has LMDB 1.0.4's `lmdb.h` and `rlmdb.h`. Programs written for 0.9 may
   keep 0.9's `lmdb.h`.
 * <a id="diff-functions"></a>**Functions.** rlmdb also has LMDB 1.0's 13
   more functions and those of `rlmdb.h` (see
@@ -1286,6 +1286,7 @@ lock stays held, and the next writer of any process waits for ever.
 | Call on another thread | Linux, FreeBSD, illumos, Solaris, Windows | Elsewhere, and with `MDB_NOLOCK` |
 |---|---|---|
 | `mdb_txn_commit` | `EPERM`, nothing committed | Commits, as in C |
+| `mdb_txn_commit2` with `MDB_TXN_KEEP` | `EPERM`, the transaction stays open | Commits, as in C |
 | `mdb_txn_prepare` | `EPERM`, the transaction stays open | Prepares, as in C |
 | `mdb_txn_abort` | The process aborts with a message | Aborts, as in C |
 
@@ -1463,6 +1464,30 @@ The message is:
   of asserting. C calls the function on internal assertion failures.
 * <a id="diff-relfunc"></a>**`mdb_set_relfunc` and `mdb_set_relctx`**
   are validated and ignored. C stores them and never calls them.
+
+### `mdb_txn_commit2`
+
+<a id="diff-commit2-keep"></a>
+#### The handle that `MDB_TXN_KEEP` keeps
+
+`mdb_txn_commit2` with `MDB_TXN_KEEP` keeps the handle if the commit
+fails. `lmdb.h` then allows only `mdb_txn_abort`. rlmdb and C differ in
+what the handle still holds:
+
+* **rlmdb** has ended the transaction. The writer lock is free, so
+  another thread or process can begin to write before the abort.
+  `mdb_get` and the other calls that check a database handle return
+  `EINVAL`.
+* **C** keeps the transaction and the writer lock until the abort.
+
+C can also free the handle of a nested transaction although the flag is
+set ([row 87](../KNOWN_C_BUGS.md#row-87)). rlmdb always keeps it.
+
+<a id="diff-commit2-prepare"></a>
+#### `MDB_TXN_PREPARE` with 0.9 files
+
+`MDB_TXN_PREPARE` is a flag of LMDB 1.0. C 0.9 ignores it and commits.
+rlmdb prepares the transaction, in every library and with both formats.
 
 ### Two-phase commit and rollback
 
@@ -1927,6 +1952,9 @@ how. What each one proves:
 * `tests/capi_valsize.rs`: a put refuses sizes far beyond their buffer,
   up to `SIZE_MAX`, and values without a buffer, as C 0.9 and 1.0 do.
   The transaction stays usable.
+* `tests/capi_commit2.rs`: `mdb_txn_commit2` with every flag returns what
+  C 0.9 and 1.0 return, for commits that succeed and that fail, and
+  leaves the same data.
 * `tests/capi_nolock.rs`: with `MDB_NOLOCK`, the Rust library keeps the
   pages of live read transactions, also across two handles, where C
   reuses them. The reader information is what C reports.

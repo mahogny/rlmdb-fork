@@ -61,7 +61,7 @@
 //! The messages are "mdb_env_open failed, …" and
 //! "mdb_env_incr_load failed, error N …".
 //!
-//! # Deliberate differences from C 0.9.37
+//! # Deliberate differences from C 0.9.38
 //!
 //! * The header flags of the *first* database (`dupsort=1`, …) are used.
 //!   C drops them (`KNOWN_C_BUGS.md` row 1).

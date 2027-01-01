@@ -30,7 +30,7 @@
 use std::os::raw::{c_int, c_uint};
 use std::ptr::{self, NonNull};
 
-use rlmdb::consts::{MDB_NOLOCK, MDB_RDONLY};
+use rlmdb::consts::{MDB_NOLOCK, MDB_RDONLY, MDB_TXN_KEEP, MDB_TXN_PREPARE};
 
 use crate::erased::{ErasedRoTxn, ErasedRwTxn};
 use crate::handles::{MDB_env, MDB_txn};
@@ -63,13 +63,14 @@ pub const WRITE_TXN_OPEN_ON_THIS_THREAD: c_int = libc::EDEADLK;
 /// * The commit ends the transaction without committing it, as a failed
 ///   commit does. The lock stays held by the thread that began the
 ///   transaction.
-/// * The prepare leaves the transaction open for its own thread.
+/// * The prepare leaves the transaction open for its own thread. So does
+///   `mdb_txn_commit2` with `MDB_TXN_KEEP`.
 ///
 /// C commits in this case, but the lock stays held, and the next writer
 /// of any process waits for ever.
 pub const WRITE_TXN_OF_OTHER_THREAD: c_int = libc::EPERM;
 
-/// C's `MDB_TXN_BEGIN_FLAGS` in 0.9.37. It holds the only flag that
+/// C's `MDB_TXN_BEGIN_FLAGS` in 0.9.38. It holds the only flag that
 /// `mdb_txn_begin` uses.
 const TXN_BEGIN_FLAGS: c_uint = MDB_RDONLY;
 
@@ -226,6 +227,51 @@ pub unsafe extern "C" fn mdb_txn_commit(txn: *mut MDB_txn) -> c_int {
     }
     // SAFETY: txn is a live handle. lmdb.h forbids using it afterwards.
     unsafe { MDB_txn::commit_and_free(txn) }
+}
+
+/// `mdb_txn_commit2` (LMDB 0.9.38 and 1.0.4): `mdb_txn_commit` with flags.
+/// Unknown flags are ignored, as in C.
+///
+/// # `MDB_TXN_KEEP`
+///
+/// A commit that succeeds frees the handle, as `mdb_txn_commit` does. If
+/// it fails, the handle stays allocated, and the program must free it
+/// with `mdb_txn_abort`. `lmdb.h` allows no other call on it.
+///
+/// The failed commit has already ended the transaction here. Its changes
+/// are discarded and the writer lock is released. Calls on the handle
+/// return an error, and its cursors can still be closed. C keeps the
+/// transaction and the lock until the abort.
+///
+/// A nested transaction stays the child of its parent until the abort. The
+/// parent returns `MDB_BAD_TXN` until then, as in C.
+///
+/// On the wrong thread ([`WRITE_TXN_OF_OTHER_THREAD`]) the transaction
+/// stays open. Its own thread can still commit or abort it.
+///
+/// # `MDB_TXN_PREPARE`
+///
+/// The call is `mdb_txn_prepare`. With `MDB_TXN_KEEP` too, a read-only or
+/// nested transaction, which a prepare commits, keeps its handle if that
+/// commit fails. C 0.9 does not have this flag and ignores it. Here it
+/// works in every library and with both formats.
+///
+/// Returns `EINVAL` for NULL, as C does.
+#[no_mangle]
+pub unsafe extern "C" fn mdb_txn_commit2(txn: *mut MDB_txn, flags: c_uint) -> c_int {
+    if txn.is_null() {
+        return EINVAL;
+    }
+    let keep = flags & MDB_TXN_KEEP != 0;
+    // SAFETY: txn is a live handle. lmdb.h forbids using it after a commit
+    // that frees it.
+    unsafe {
+        if flags & MDB_TXN_PREPARE != 0 {
+            MDB_txn::prepare(txn, keep)
+        } else {
+            MDB_txn::commit(txn, keep)
+        }
+    }
 }
 
 /// `mdb_txn_abort`: abandon all the operations of the transaction and free

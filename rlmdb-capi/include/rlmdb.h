@@ -218,7 +218,7 @@ const rlmdb_version_info *rlmdb_version(void);
 	/** @brief Return the version information as one line of text.
 	 *
 	 * In librlmdb the line is for example "rlmdb 0.0.0 (mdb_version 0.0.0;
-	 * format 0.9 = LMDB 0.9.37; format 1.0 = LMDB 1.0.3)", and
+	 * format 0.9 = LMDB 0.9.38; format 1.0 = LMDB 1.0.4)", and
 	 * #mdb_version() returns the same string. In the stubs the line has
 	 * "mdb_version 0.9.85" and "mdb_version 1.0.85", and #mdb_version()
 	 * returns LMDB's form, "LMDB 0.9.85: (rlmdb 0.0.0)".

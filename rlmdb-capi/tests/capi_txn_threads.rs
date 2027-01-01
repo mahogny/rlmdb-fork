@@ -466,6 +466,21 @@ fn write_txn_ended_on_another_thread() {
         assert_eq!(unsafe { mdb_txn_commit(t2.0) }, 0);
         assert_eq!(env.get(b"k").as_deref(), Some(&b"2"[..]));
 
+        // mdb_txn_commit2 with MDB_TXN_KEEP keeps the handle after an
+        // error. Only its own thread can end the transaction, so it stays
+        // open too.
+        let t2 = Moved(env.begin(0));
+        put(t2.0, b"keep", b"1");
+        // SAFETY: live handle, freed if the commit succeeds.
+        let rc = on_other_thread(move || unsafe { mdb_txn_commit2(t2.ptr(), MDB_TXN_KEEP) });
+        assert_eq!(rc, expected);
+        if refused {
+            assert_eq!(env.get(b"keep"), None);
+            // SAFETY: live handle, not used afterwards.
+            assert_eq!(unsafe { mdb_txn_commit2(t2.0, MDB_TXN_KEEP) }, 0);
+        }
+        assert_eq!(env.get(b"keep").as_deref(), Some(&b"1"[..]));
+
         // A prepared transaction's commit.
         if refused {
             commit_ends_txn_of_other_thread(env, true);

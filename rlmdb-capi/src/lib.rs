@@ -18,14 +18,14 @@
 //!
 //! All three libraries export the same functions:
 //!
-//! * those of LMDB 0.9.37's `lmdb.h`;
+//! * those of LMDB 0.9.38's `lmdb.h`;
 //! * those that LMDB 1.0's `lmdb.h` adds ([`v10`]), which are implemented
 //!   where rlmdb can and return `ENOTSUP` otherwise;
 //! * rlmdb's own `rlmdb_*` functions.
 //!
 //! The headers are in `include`:
 //!
-//! * `lmdb.h` is the header of LMDB 1.0.3, unmodified. It is the API of
+//! * `lmdb.h` is the header of LMDB 1.0.4, unmodified. It is the API of
 //!   all three libraries: a superset of 0.9's with the same ABI.
 //! * `rlmdb.h` declares rlmdb's functions. It also works after LMDB 0.9's
 //!   `lmdb.h`.
