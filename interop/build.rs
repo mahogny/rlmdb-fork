@@ -496,6 +496,15 @@ fn c_build(lmdb_dir: &Path) -> cc::Build {
         .flag("-Wno-unused-parameter")
         .flag_if_supported("-Wbad-function-cast")
         .flag_if_supported("-Wuninitialized");
+    // mdb.c has a memory barrier that is compiled only for GCC 4.4 or later
+    // (`mdb_env_write_meta`). clang says that it is GCC 4.2. Without the
+    // barrier, a reader on ARM can see a commit of a C writer with
+    // MDB_WRITEMAP before its data (`KNOWN_C_BUGS.md` row 92). That made
+    // the scenario `write_map_writers` fail now and then. GCC does not know
+    // the flag and does not need it, and x86-64 does not need the barrier.
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64") {
+        b.flag_if_supported("-fgnuc-version=4.4.0");
+    }
     b
 }
 

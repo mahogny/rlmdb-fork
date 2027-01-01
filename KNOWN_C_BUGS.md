@@ -122,6 +122,7 @@ leave the rest to the section.
 | [89](#row-89) | `mdb_dbi_open` | A reused handle slot loses changes and frees pages in use. | Keeps the slot, or fails. | None |
 | [90](#row-90) | `mdb_page_alloc` | Reads node 0 of an empty free-DB leaf. | Reclaims nothing. | None |
 | [91](#row-91) | `mdb_txn_commit`, nested | `DB_NEW` outlives a drop in the child. | Clears it. | None |
+| [92](#row-92) | `mdb_env_write_meta` | Built by clang on ARM, `MDB_WRITEMAP` commits are seen before their data. | Uses a barrier. | None |
 
 ## Details
 
@@ -3681,6 +3682,35 @@ transaction, only a handle that still is the one it created is published
 or closed.
 
 **Interop impact.** None. Handles are per process.
+
+<a id="row-92"></a>
+### Row 92: Built by clang on ARM, a commit can be seen before its data
+
+**Where in C.** `mdb.c`, `mdb_env_write_meta` with `MDB_WRITEMAP`, both
+releases (0.9 line 3980, 1.0 line 4929). A memory barrier keeps the data
+pages and the meta page visible before the new `mm_txnid` (ITS#7969). It is
+compiled only for GCC 4.4 or later. clang says that it is GCC 4.2, so its
+builds have no barrier.
+
+**What C does.** ARM and other CPUs may show the stores of a commit to
+another CPU in another order. With `MDB_WRITEMAP` and `MDB_NOSYNC` no system
+call orders them either. A reader, C or Rust, can then begin on the new
+commit and still see the old contents of its pages. On an Apple M-series
+machine, with a C writer that commits without a pause, 15 to 50 of 25
+million snapshots had old data. x86-64 keeps stores in order and is not
+affected.
+
+**What rlmdb does.** Its writers always use a barrier. Its readers cannot
+detect old contents in a data page, so they are exposed to such a C writer
+like C's readers are.
+
+**Interop impact.** Readers next to a C writer that was built by clang for
+ARM and commits with both flags. The files are not affected.
+
+**Tests.** With the barrier compiled in, 96 million snapshots next to C
+writers showed no old data. `interop/build.rs` builds its C libraries that
+way. The scenario `write_map_writers` is therefore strict for the readers
+that run on rlmdb.
 
 ## LMDB 1.0
 
