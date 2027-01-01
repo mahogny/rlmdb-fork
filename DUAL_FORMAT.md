@@ -311,8 +311,8 @@ typedef struct rlmdb_version_info {
 	unsigned	size;		/* sizeof(rlmdb_version_info) of the library; fields are only ever appended */
 	int		rlmdb_major, rlmdb_minor, rlmdb_patch;	/* the Rust crate version */
 	int		lmdb_major, lmdb_minor, lmdb_patch;	/* what mdb_version() reports: librlmdb rlmdb's, the stubs 0, 9, 85 and 1, 0, 85 */
-	int		v09_major, v09_minor, v09_patch;	/* C release the 0.9 format and API match: 0, 9, 37 */
-	int		v10_major, v10_minor, v10_patch;	/* C release the 1.0 format and API match: 1, 0, 3 */
+	int		v09_major, v09_minor, v09_patch;	/* C release the 0.9 format and API match: 0, 9, 38 */
+	int		v10_major, v10_minor, v10_patch;	/* C release the 1.0 format and API match: 1, 0, 4 */
 } rlmdb_version_info;
 
 const rlmdb_version_info *rlmdb_version(void);		/* static, never freed */

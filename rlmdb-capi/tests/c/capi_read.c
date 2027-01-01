@@ -127,7 +127,7 @@ static void test_version(void)
 	 * header at run time. librlmdb reports that of rlmdb (DETAILS.md,
 	 * "Differences from C LMDB 0.9.38"), which capi_version.c checks in
 	 * detail. */
-	CHECK(MDB_VERSION_FULL == MDB_VERINT(0, 9, 37));
+	CHECK(MDB_VERSION_FULL == MDB_VERINT(0, 9, 38));
 #ifdef LMDB_RUST
 	{
 		/* A 0.9 program may include rlmdb.h after its lmdb.h. */

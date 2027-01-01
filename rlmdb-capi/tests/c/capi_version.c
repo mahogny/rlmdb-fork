@@ -48,7 +48,7 @@ static void test_struct(const char *crate_version)
 		v->v09_patch == MDB_VERSION_PATCH);
 #endif
 	CHECK(v->v09_major == 0 && v->v09_minor == 9 && v->v09_patch == 38);
-	CHECK(v->v10_major == 1 && v->v10_minor == 0 && v->v10_patch == 3);
+	CHECK(v->v10_major == 1 && v->v10_minor == 0 && v->v10_patch == 4);
 }
 
 static void test_strings(const char *line, const char *lmdb_line)

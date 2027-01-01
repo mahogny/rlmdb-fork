@@ -560,8 +560,8 @@ typedef struct rlmdb_version_info {
 	unsigned	size;		/* sizeof(rlmdb_version_info) of the library */
 	int		rlmdb_major, rlmdb_minor, rlmdb_patch;	/* the rlmdb version */
 	int		lmdb_major, lmdb_minor, lmdb_patch;	/* what mdb_version() reports: librlmdb rlmdb's, the stubs 0, 9, 85 and 1, 0, 85 */
-	int		v09_major, v09_minor, v09_patch;	/* C release the 0.9 format and API match: 0, 9, 37 */
-	int		v10_major, v10_minor, v10_patch;	/* C release the 1.0 format matches: 1, 0, 3 */
+	int		v09_major, v09_minor, v09_patch;	/* C release the 0.9 format and API match: 0, 9, 38 */
+	int		v10_major, v10_minor, v10_patch;	/* C release the 1.0 format matches: 1, 0, 4 */
 } rlmdb_version_info;
 
 const rlmdb_version_info *rlmdb_version(void);	/* static, never freed */
@@ -1049,7 +1049,7 @@ The differences are in these groups:
 <a id="diff-version"></a>
 #### `mdb_version()`
 
-C reports its header's version: 0, 9, 37 and `MDB_VERSION_STRING`,
+C reports its header's version: 0, 9, 38 and `MDB_VERSION_STRING`,
 `LMDB 0.9.38: (Dec 04, 2026)`. rlmdb reports a version that tells it
 from C:
 
