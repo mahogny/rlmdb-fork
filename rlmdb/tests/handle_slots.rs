@@ -784,3 +784,67 @@ fn a_read_cursor_keeps_the_order_of_its_database() {
         assert!(cursor.set(&i.to_be_bytes()).unwrap().is_some(), "key {i}");
     }
 }
+
+/// All keys of `db` in the order of the tree. Each of them must be found.
+fn keys_in_order(env: &Environment, db: Dbi) -> String {
+    let txn = env.begin_ro_txn().unwrap();
+    let mut cursor = txn.cursor(db).unwrap();
+    let mut keys = Vec::new();
+    while let Some((k, _)) = cursor.next().unwrap() {
+        assert!(txn.get(db, k).unwrap().is_some(), "{k:?} is not found");
+        keys.push(String::from_utf8(k.to_vec()).unwrap());
+    }
+    keys.join(" ")
+}
+
+/// A nested transaction gives the main DB another order and aborts. The
+/// parent goes on in the old order.
+#[test]
+fn an_aborted_order_of_the_main_db_is_undone() {
+    for format in [Format::V09, Format::V10] {
+        let dir = common::tempdir();
+        let env = env(dir.path(), format, 8);
+        let mut txn = env.begin_rw_txn().unwrap();
+        for k in ["ab", "ba", "cz", "da"] {
+            txn.put(Dbi::MAIN, k.as_bytes(), b"1", NONE).unwrap();
+        }
+        let mut child = txn.begin_nested_txn().unwrap();
+        child.create_db(None, DatabaseFlags::REVERSE_KEY).unwrap();
+        child.abort();
+        for k in ["az", "bb", "zz", "ya"] {
+            txn.put(Dbi::MAIN, k.as_bytes(), b"2", NONE).unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(keys_in_order(&env, Dbi::MAIN), "ab az ba bb cz da ya zz");
+    }
+}
+
+/// A nested transaction sets a comparison function and aborts. The function
+/// stays, as in C, also if the nested transaction closed or dropped the
+/// database. The parent uses it then, like every later transaction.
+#[test]
+fn an_order_set_in_an_aborted_child_reaches_the_parent() {
+    for how in ["set", "set and drop", "close, open and set"] {
+        let dir = common::tempdir();
+        let env = env(dir.path(), Format::V09, 8);
+        let a = env.create_db(Some("a"), CREATE).unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.stat(a).unwrap();
+        let mut child = txn.begin_nested_txn().unwrap();
+        if how.starts_with("close") {
+            env.close_db(a);
+            assert_eq!(child.open_db(Some("a")).unwrap(), a);
+        }
+        child.set_compare(a, Some(reverse)).unwrap();
+        child.put(a, b"x", b"1", NONE).unwrap();
+        if how.ends_with("drop") {
+            child.drop_db(a).unwrap();
+        }
+        child.abort();
+        for k in ["b", "a", "d", "c"] {
+            txn.put(a, k.as_bytes(), b"2", NONE).unwrap();
+        }
+        txn.commit().unwrap();
+        assert_eq!(keys_in_order(&env, a), "d c b a", "{how}");
+    }
+}

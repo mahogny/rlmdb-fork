@@ -62,7 +62,7 @@ impl<'env> RwTxn<'env> {
     /// `_mdb_cursor_del`: delete the item at `mc`. With `MDB_NODUPDATA`,
     /// delete all duplicates of its key.
     pub(crate) fn del_at(&mut self, mc: CRef, flags: u32) -> Result<()> {
-        let mut txn = FailOnPanic(self);
+        let mut txn = FailOnPanic::new(self);
         let rc = txn.del_at0(mc, flags);
         if let Err(e) = &rc {
             txn.fail_unless_clean(e);
@@ -947,7 +947,7 @@ impl<'env> RwTxn<'env> {
         data: Option<&[u8]>,
         flags: u32,
     ) -> Result<()> {
-        let mut txn = FailOnPanic(self);
+        let mut txn = FailOnPanic::new(self);
         let slot = txn.open_slot(dbi, false);
         let rc = txn.del0_with(CRef::main(slot), key, data, flags);
         txn.close_slot(slot);
@@ -1016,7 +1016,7 @@ impl<'env> RwTxn<'env> {
                 return self.drop_main_with_named_dbs(del);
             }
         }
-        FailOnPanic(self).mdb_drop0(dbi, del)
+        FailOnPanic::new(self).mdb_drop0(dbi, del)
     }
 
     /// LMDB 1.0's `mdb_drop` of the main DB when it may record named
@@ -1043,7 +1043,7 @@ impl<'env> RwTxn<'env> {
         let rc = match rc {
             // Already empty: nothing to do, the record stays as it is.
             Ok(false) => Ok(()),
-            Ok(true) => FailOnPanic(self).mdb_drop0(MAIN_DBI as usize, del),
+            Ok(true) => FailOnPanic::new(self).mdb_drop0(MAIN_DBI as usize, del),
             Err(e) => Err(e),
         };
         self.close_cursor(id);

@@ -1623,3 +1623,30 @@ fn a_leaked_read_transaction_is_given_up_at_the_close() {
     drop(first);
     assert_eq!(second.in_memory_readers(), Some(0));
 }
+
+/// A destructor writes and commits while the thread unwinds from a panic that
+/// has nothing to do with the database. The transaction is sound, so the
+/// commit works.
+#[test]
+fn a_destructor_can_commit_during_a_panic() {
+    struct WritesAtTheEnd<'e>(&'e Environment);
+    impl Drop for WritesAtTheEnd<'_> {
+        fn drop(&mut self) {
+            let none = WriteFlags::empty();
+            let mut txn = self.0.begin_rw_txn().unwrap();
+            txn.put(Dbi::MAIN, b"k", b"v", none).unwrap();
+            txn.put(Dbi::MAIN, b"gone", b"v", none).unwrap();
+            assert!(txn.del(Dbi::MAIN, b"gone", None).unwrap());
+            txn.commit().unwrap();
+        }
+    }
+    let dir = common::tempdir();
+    let env = env(dir.path());
+    let run = std::panic::AssertUnwindSafe(|| {
+        let _writer = WritesAtTheEnd(&env);
+        panic!("of the program");
+    });
+    assert!(std::panic::catch_unwind(run).is_err());
+    let txn = env.begin_ro_txn().unwrap();
+    assert_eq!(txn.get(Dbi::MAIN, b"k").unwrap(), Some(&b"v"[..]));
+}

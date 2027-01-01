@@ -373,6 +373,6 @@ impl Environment {
 /// `(pgno_t)-1`, the value in a page that a rollback wrote.
 /// `TxnCore::set_snapshot` takes a snapshot under the same condition
 /// (`KNOWN_C_BUGS.md` row 49).
-fn holds_snapshot(meta: &Meta) -> bool {
+pub(crate) fn holds_snapshot(meta: &Meta) -> bool {
     meta.last_pgno >= NUM_METAS as u64 - 1 && meta.last_pgno != u64::MAX
 }

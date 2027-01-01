@@ -67,7 +67,7 @@
 use std::sync::Arc;
 
 use crate::consts::*;
-use crate::core::dbi::{name_id, TxnDb, DB_DIRTY, DB_NEW, DB_STALE, DB_VALID};
+use crate::core::dbi::{name_id, DbiRegistry, TxnDb, DB_DIRTY, DB_NEW, DB_STALE, DB_VALID};
 use crate::core::dirty::{DirtyPages, Layer, SpillSet};
 use crate::core::txn::TxnCore;
 use crate::core::txn_rw::{RwTxn, WriteState, TXN_ERROR, TXN_FINISHED, TXN_HAS_CHILD};
@@ -434,8 +434,7 @@ impl<'env> RwTxn<'env> {
                     pe.seq = seq;
                 }
             }
-            let child_dbs = self.core.dbs.get_mut();
-            for (i, (pe, ce)) in p.dbs.iter_mut().zip(child_dbs.iter()).enumerate() {
+            for (i, pe) in p.dbs.iter_mut().enumerate() {
                 if pe.state == 0 {
                     continue;
                 }
@@ -456,14 +455,20 @@ impl<'env> RwTxn<'env> {
                     if pe.state & DB_DIRTY == 0 {
                         pe.state |= DB_STALE;
                     }
-                } else if ce.state != 0 && ce.seq == pe.seq {
-                    // Comparators set during the child are
-                    // environment-wide in C, because `mdb_set_compare`
-                    // writes `me_dbxs`. They survive the abort.
-                    pe.key_cmp = ce.key_cmp;
-                    pe.dup_cmp = ce.dup_cmp;
                 }
             }
+            // Comparison functions set during the child are
+            // environment-wide in C, because `mdb_set_compare` writes
+            // `me_dbxs`. They survive the abort, also if the child dropped
+            // the database after that. An order that came from flags which
+            // the child set does not survive. The flags of the parent count.
+            let slots = registry.read();
+            for (i, (pe, slot)) in p.dbs.iter_mut().zip(slots.iter()).enumerate() {
+                if pe.state != 0 && registry.seq_of(i) == pe.seq {
+                    (pe.key_cmp, pe.dup_cmp) = DbiRegistry::comparators(slot, i, pe.db.flags);
+                }
+            }
+            drop(slots);
             cursors.restore(cursor_backup);
             if how == End::Failed {
                 p.w.flags |= TXN_ERROR;

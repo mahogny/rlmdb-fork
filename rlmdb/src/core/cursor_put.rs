@@ -429,7 +429,7 @@ impl<'env> RwTxn<'env> {
         data: PutData<'_>,
         flags: u32,
     ) -> Result<usize> {
-        let mut txn = FailOnPanic(self);
+        let mut txn = FailOnPanic::new(self);
         let rc = txn.put_at0(mc, key, data, flags);
         if let Err(e) = &rc {
             txn.fail_unless_clean(e);

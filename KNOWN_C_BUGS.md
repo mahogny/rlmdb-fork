@@ -3053,6 +3053,10 @@ several effects:
   `SIGBUS`. Such a page was allocated by a commit but never written.
 * A stale overflow header whose run was partly reused makes the walk skip
   live pages.
+* A writer can reuse a freed run during the dump. C reads the length of the
+  run from the map, and writes the run from the map later. The header can
+  have another length by then. The dump fails with `EFAULT`, or the restore
+  is wrong.
 
 This was seen with C 1.0's `mdb_dump -i` after `mdb_drop -d` of a
 database that held a 25-page value, followed by four small commits
@@ -3068,6 +3072,9 @@ page there for a record only under these conditions:
   of an aborted transaction.
 * An overflow header is taken only with a run of at least one page. The
   run must end by the end of the snapshot and the end of the file.
+
+The header of a record is read from the file only once. The one that was
+checked is the one that is written, whatever a writer does meanwhile.
 
 A record is written when it reaches past the records before it. It is
 written whole, and overlaps the record before where it begins inside
@@ -3845,7 +3852,8 @@ the reverse order, while the file says that they are in the normal order.
 Other processes do not find them.
 
 **What rlmdb does.** The comparison function of a transaction follows from
-the flags of its snapshot. The abort undoes both.
+the flags of its snapshot. The abort undoes both. The same holds for a nested
+transaction: its parent goes on in the order of the parent's flags.
 
 **Interop impact.** The file of a C process that did this is out of order,
 for C and for rlmdb.
@@ -3970,6 +3978,11 @@ the newest snapshot on disk, as `mdb_env_rollback` does. The older snapshot
 is then the newest (`Environment::give_up_newest`). If the transaction does
 not commit, the file holds the older snapshot, whole. A transaction that
 aborts before it writes a page leaves the newest snapshot as it is.
+
+The meta page of the undone snapshot holds no snapshot. The handle keeps the
+flag after an abort, and goes on from the older snapshot. So the rule of the
+flag skips a meta page without a snapshot (`Pick::Previous`). This also holds
+for a later open with the flag.
 
 **Interop impact.** A commit leaves the file that C leaves. After an abort,
 C and rlmdb read the older snapshot.

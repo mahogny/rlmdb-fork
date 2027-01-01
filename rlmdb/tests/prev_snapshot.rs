@@ -920,3 +920,105 @@ fn giving_up_the_first_commit_of_all() {
         assert_eq!(contents(&env), ("b=2".into(), 1), "{format:?}");
     }
 }
+
+/// A write transaction with `PREV_SNAPSHOT` gave the newest snapshot up and
+/// aborted. The handle goes on from the older snapshot in everything it
+/// does, and a new handle with the flag opens that snapshot too.
+#[test]
+fn the_handle_works_after_the_newest_snapshot_was_given_up() {
+    let none = EnvironmentFlags::empty();
+    for format in FORMATS {
+        for lock in [none, EnvironmentFlags::NO_LOCK] {
+            for how in ["prepare", "write map"] {
+                let what = format!("{format:?} {lock:?} {how}");
+                let dir = common::tempdir();
+                {
+                    let env = open(dir.path(), format, lock).unwrap();
+                    for v in 1..=5 {
+                        let mut txn = env.begin_rw_txn().unwrap();
+                        fill(&mut txn, RECORDS, v);
+                        txn.commit().unwrap();
+                    }
+                }
+                let map = if how == "write map" {
+                    EnvironmentFlags::WRITE_MAP
+                } else {
+                    none
+                };
+                let flags = EnvironmentFlags::PREV_SNAPSHOT | map | lock;
+                let env = open(dir.path(), format, flags).unwrap();
+                let check = |env: &Environment| {
+                    let info = env.info().unwrap();
+                    assert_eq!(info.last_txnid as u64, 4, "{what}");
+                    assert!(info.last_pgno < 1 << 20, "{what}");
+                    let entries = env.stat().unwrap().entries;
+                    assert_eq!(entries as u32, RECORDS, "{what}");
+                    let txn = env.begin_ro_txn().unwrap();
+                    assert_eq!(txn.id(), 4, "{what}");
+                };
+                let give_up = || {
+                    let mut txn = env.begin_rw_txn().unwrap();
+                    fill(&mut txn, RECORDS, 99);
+                    match how {
+                        "prepare" => txn.prepare().unwrap().abort(),
+                        _ => txn.abort(),
+                    }
+                };
+                check(&env);
+                give_up();
+                check(&env);
+                let size = env.info().unwrap().map_size;
+                env.set_map_size(size * 2).unwrap();
+                let copy = common::disk_tempdir();
+                env.copy_to_path(copy.path(), false).unwrap();
+                assert_eq!(whole_snapshot(copy.path(), format), 4, "{what}");
+                give_up();
+                check(&env);
+                drop(env);
+
+                let env = open(dir.path(), format, flags).unwrap();
+                check(&env);
+                let mut txn = env.begin_rw_txn().unwrap();
+                fill(&mut txn, RECORDS, 5);
+                txn.commit().unwrap();
+                drop(env);
+                assert_eq!(whole_snapshot(dir.path(), format), 5, "{what}");
+            }
+        }
+    }
+}
+
+/// A commit with `PREV_SNAPSHOT` changes only the flags of the main DB, so it
+/// writes no page. Its meta page cannot be written. The change must not
+/// become visible under the txnid of the newest snapshot
+/// (`KNOWN_C_BUGS.md` row 102).
+#[test]
+fn a_failed_commit_of_flags_leaves_a_whole_snapshot() {
+    let none = EnvironmentFlags::empty();
+    for format in FORMATS {
+        let dir = common::tempdir();
+        {
+            let env = open(dir.path(), format, none).unwrap();
+            for v in 1..=5 {
+                let mut txn = env.begin_rw_txn().unwrap();
+                fill(&mut txn, RECORDS, v);
+                txn.commit().unwrap();
+            }
+        }
+        let env = open(dir.path(), format, EnvironmentFlags::PREV_SNAPSHOT).unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.create_db(None, rlmdb::DatabaseFlags::REVERSE_KEY)
+            .unwrap();
+        env.fail_next_meta_sync(5);
+        assert!(txn.commit().is_err());
+        drop(env);
+        whole_snapshot(dir.path(), format);
+        let env = open(dir.path(), format, none).unwrap();
+        let txn = env.begin_ro_txn().unwrap();
+        let flags = txn.db_flags(Dbi::MAIN).unwrap();
+        assert!(
+            !flags.contains(rlmdb::DatabaseFlags::REVERSE_KEY),
+            "{format:?}"
+        );
+    }
+}

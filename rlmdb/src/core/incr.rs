@@ -497,9 +497,18 @@ impl<'f> FileView<'f> {
 
     /// Writes the bytes of the file from `pos` to `end` to `out`. Both
     /// lie within the file.
+    ///
+    /// Bytes that the window holds are written from there, and are not read
+    /// again. See [`walk`] for why that matters.
     fn copy(&mut self, mut pos: u64, end: u64, out: &mut impl Write) -> Result<()> {
         while pos < end {
-            let n = (end - pos).min(self.buf.len() as u64) as usize;
+            let held = self.start + self.len as u64;
+            let ready = if (self.start..held).contains(&pos) {
+                held - pos
+            } else {
+                self.buf.len() as u64
+            };
+            let n = (end - pos).min(ready) as usize;
             write_all(out, self.bytes(pos, n)?)?;
             pos += n as u64;
         }
@@ -521,6 +530,13 @@ struct Range {
 /// It visits every page position from 2 to `next_pgno - 1`, or to the end
 /// of the file. It writes to `out` the records that [`record_pages`]
 /// finds, if they reach past the records before.
+///
+/// A writer can reuse the free pages of the snapshot during the dump. The
+/// header of a freed run can therefore change at any time. The loader takes
+/// the length of a record from its header. So the header that is written
+/// must be the one that was checked, and it is read from the file only once.
+/// The rest of such a run may change, because no page of the snapshot is
+/// free.
 fn walk(
     l: &Layout,
     file: &mut FileView<'_>,
@@ -536,7 +552,9 @@ fn walk(
     let mut covered = NUM_METAS as u64;
     for pg in NUM_METAS as u64..last {
         let mut hdr = [0u8; V10.page_hdr];
-        hdr[..l.page_hdr].copy_from_slice(file.bytes(pg * ps, l.page_hdr)?);
+        // The whole page, so that `copy` finds it in the window.
+        let page = file.bytes(pg * ps, file.ps)?;
+        hdr[..l.page_hdr].copy_from_slice(&page[..l.page_hdr]);
         let Some(pages) = record_pages(l, &hdr, pg, last, range) else {
             continue;
         };

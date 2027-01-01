@@ -221,12 +221,28 @@ impl SpareTxn {
 /// may then be half changed. Dropping the guard while unwinding sets the
 /// mark. A caller that catches the panic can then only abort. A commit
 /// fails with `MdbError::BadTxn`.
-pub(crate) struct FailOnPanic<'a, 'env>(pub(crate) &'a mut RwTxn<'env>);
+///
+/// The thread can be unwinding already when the operation starts. A
+/// destructor then uses the transaction, and nothing is wrong with it. So
+/// only a panic that began after the guard was made counts.
+pub(crate) struct FailOnPanic<'a, 'env> {
+    txn: &'a mut RwTxn<'env>,
+    /// Whether the thread was panicking when the guard was made.
+    before: bool,
+}
+
+impl<'a, 'env> FailOnPanic<'a, 'env> {
+    /// Wraps `txn` for one operation.
+    pub(crate) fn new(txn: &'a mut RwTxn<'env>) -> FailOnPanic<'a, 'env> {
+        let before = std::thread::panicking();
+        FailOnPanic { txn, before }
+    }
+}
 
 impl Drop for FailOnPanic<'_, '_> {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.w.flags |= TXN_ERROR;
+        if !self.before && std::thread::panicking() {
+            self.txn.w.flags |= TXN_ERROR;
         }
     }
 }
@@ -234,13 +250,13 @@ impl Drop for FailOnPanic<'_, '_> {
 impl<'env> std::ops::Deref for FailOnPanic<'_, 'env> {
     type Target = RwTxn<'env>;
     fn deref(&self) -> &RwTxn<'env> {
-        self.0
+        self.txn
     }
 }
 
 impl std::ops::DerefMut for FailOnPanic<'_, '_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0
+        self.txn
     }
 }
 

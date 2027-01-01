@@ -138,6 +138,7 @@ use crate::core::dbi::{Dbi, DbiRegistry};
 use crate::core::freelist::next_txnid_key;
 use crate::core::reader::{LockRegion, ReaderInfo, ReaderTable};
 use crate::core::registry::{LocalShared, Registration, NO_OWNER};
+use crate::core::rollback::holds_snapshot;
 use crate::core::txn::{RoTxn, Transaction};
 use crate::core::txn_rw::{RwTxn, SpareTxn};
 use crate::core::{Info, Stat};
@@ -522,6 +523,11 @@ pub(crate) enum Pick {
     Newest,
     /// The older one, as `MDB_PREVSNAPSHOT` picks. It has the smaller
     /// txnid. On a tie it is meta page 1, as in `mdb_env_pick_meta`.
+    ///
+    /// It is the newer one if the older one holds no snapshot
+    /// ([`holds_snapshot`]). A rollback leaves such a page. So does a write
+    /// transaction with `PREV_SNAPSHOT` that gave the newest snapshot up and
+    /// did not commit (`Environment::give_up_newest`).
     Previous,
 }
 
@@ -1888,7 +1894,8 @@ fn check_v10_features(file: &File, page_size: usize, meta0_flags: u16) -> Result
 /// the one of page 0, or `None` for an empty file, which is a new
 /// environment.
 ///
-/// `pick` picks the newer one, or with `MDB_PREVSNAPSHOT` the older one.
+/// `pick` picks the newer one, or with `MDB_PREVSNAPSHOT` the older one that
+/// holds a snapshot ([`Pick::Previous`]).
 /// On a tie it is page 0 either way, as with C's `prev` argument.
 fn read_header(file: &File, layout: &Layout, pick: Pick) -> Result<Option<(Meta, Meta)>> {
     // sizeof(MDB_metabuf): the page header and the meta. The buffer is
@@ -1911,7 +1918,8 @@ fn read_header(file: &File, layout: &Layout, pick: Pick) -> Result<Option<(Meta,
         first.get_or_insert(meta);
         match (best, pick) {
             (Some(b), Pick::Newest) if meta.txnid <= b.txnid => {}
-            (Some(b), Pick::Previous) if meta.txnid >= b.txnid => {}
+            (Some(b), Pick::Previous)
+                if !holds_snapshot(&meta) || (holds_snapshot(&b) && meta.txnid >= b.txnid) => {}
             _ => best = Some(meta),
         }
         // As C: the second meta page is at the first one's page size.
@@ -1922,10 +1930,14 @@ fn read_header(file: &File, layout: &Layout, pick: Pick) -> Result<Option<(Meta,
 
 /// The index (0 or 1) of the meta page `pick` picks of `metas`, as
 /// `mdb_env_pick_meta`: `metas[(metas[0].txnid < metas[1].txnid) ^ prev]`.
+/// [`Pick::Previous`] names the exception.
 pub(crate) fn pick_index(metas: &[Meta; 2], pick: Pick) -> usize {
     match pick {
         Pick::Newest => pick_newest(metas),
-        Pick::Previous => pick_newest(metas) ^ 1,
+        Pick::Previous => {
+            let newest = pick_newest(metas);
+            newest ^ usize::from(holds_snapshot(&metas[newest ^ 1]))
+        }
     }
 }
 

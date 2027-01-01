@@ -296,6 +296,24 @@ impl DbiRegistry {
         }
     }
 
+    /// Gives slot `i` the flags that the writer created its database with.
+    /// Returns the old ones, or `None` if the slot no longer has the sequence
+    /// number `seq` and is left alone.
+    ///
+    /// A commit does this before it publishes its txnid. The slot can be open
+    /// for every transaction with other flags, from a database of that name
+    /// that was dropped. A reader that begins right after the commit compares
+    /// the flags of the new database with those of the slot.
+    pub(crate) fn set_new_flags(&self, i: usize, seq: u32, flags: u16) -> Option<u16> {
+        let mut slots = self.write();
+        let slot = slots.get_mut(i).filter(|s| s.name.is_some())?;
+        if self.seq(i) != seq {
+            return None;
+        }
+        let new = (u32::from(flags) & PERSISTENT_FLAGS) as u16;
+        Some(std::mem::replace(&mut slot.flags, new))
+    }
+
     /// [`DbiRegistry::close`], if slot `i` still has the sequence number
     /// `seq`. Otherwise the handle was closed already, and the slot may be
     /// that of another database.
@@ -1191,6 +1209,53 @@ mod tests {
 
     fn code(e: Error) -> i32 {
         e.to_err_code()
+    }
+
+    /// A database is dropped, and created again with other flags. Its handle
+    /// is open meanwhile, for a reader of the old snapshot. A new reader that
+    /// begins when the commit has published its txnid, and has not finished
+    /// its handles, can use the database.
+    #[test]
+    fn a_recreated_database_has_its_flags_at_the_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Environment::builder().max_dbs(4).open(dir.path()).unwrap();
+        let create = DatabaseFlags::CREATE;
+        let a = env.create_db(Some("a"), create).unwrap();
+        let old = env.begin_ro_txn().unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.drop_db(a).unwrap();
+        txn.commit().unwrap();
+        old.open_db(Some("a")).unwrap();
+        let dup = DatabaseFlags::DUP_SORT;
+
+        // A commit that fails leaves the handle as it was.
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.create_db(Some("a"), create | dup).unwrap();
+        env.fail_next_meta_sync(5);
+        assert!(txn.write_meta().is_err());
+        let a = old.open_db(Some("a")).unwrap();
+        assert_eq!(old.stat(a).unwrap().entries, 0);
+        drop(txn);
+        drop(old);
+        drop(env);
+
+        let env = Environment::builder().max_dbs(4).open(dir.path()).unwrap();
+        let a = env.create_db(Some("b"), create).unwrap();
+        let old = env.begin_ro_txn().unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.drop_db(a).unwrap();
+        txn.commit().unwrap();
+        old.open_db(Some("b")).unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.create_db(Some("b"), create | dup).unwrap();
+        assert!(txn.prepare0().unwrap());
+        txn.write_meta().unwrap();
+        let new = env.begin_ro_txn().unwrap();
+        let b = new.open_db(Some("b")).unwrap();
+        assert_eq!(new.stat(b).unwrap().entries, 0);
+        assert_eq!(new.db_flags(b).unwrap(), dup);
+        drop(new);
+        txn.end(true);
     }
 
     /// Names are validated as C validates keys in `mdb_dbi_open`.

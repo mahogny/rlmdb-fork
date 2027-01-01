@@ -1629,6 +1629,12 @@ struct Driver<'a> {
     /// The unmasked outputs of the previous step, for spotting stale counts.
     prev_raw: Option<(String, String)>,
     heal: std::collections::VecDeque<String>,
+    /// The key that each cursor last searched for with `MDB_SET` and did not
+    /// find. It is kept until the cursor is used again or something is
+    /// written, and is for [`left_behind`].
+    missed: std::collections::HashMap<usize, String>,
+    /// An op of `heal`, a cursor, and the item that C must find with it.
+    expect: Option<(String, usize, (String, String))>,
     i: usize,
     /// C's output for an `nb` op, compared once Rust's child exists.
     pending_c_line: Option<String>,
@@ -1677,6 +1683,23 @@ impl Driver<'_> {
         }
     }
 
+    /// Keeps [`Driver::missed`] up to date after the step `op` with the output
+    /// `line`.
+    fn note_missed(&mut self, op: &str, line: &str) {
+        let f: Vec<&str> = op.split(':').collect();
+        match (f[0], cursor_of(op)) {
+            ("d", _) => {}
+            ("g" | "cd", Some(n)) => {
+                self.missed.remove(&n);
+                let set = f[0] == "g" && f[2].parse() == Ok(MDB_SET);
+                if set && !self.dupsort && line.starts_with("g rc=-30798") {
+                    self.missed.insert(n, f[3].to_owned());
+                }
+            }
+            _ => self.missed.clear(),
+        }
+    }
+
     /// Compares the output of C and Rust of a step. Returns `false` if C
     /// took a known-buggy path and the round must stop.
     fn compare(&mut self, op: String, cl: String, rl_raw: String) -> bool {
@@ -1709,6 +1732,9 @@ impl Driver<'_> {
             }
         }
         self.prev_raw = Some((cl.clone(), rl_raw));
+        if let Some((_, n, item)) = self.expect.take_if(|e| e.0 == op) {
+            assert_eq!(item_of(&cl, n), Some(item), "{tag}: step {i} {op:?}");
+        }
         let cl = mask_counts(&op, &cl);
         if cl != rl && self.dupsort {
             if let Some(stale) = stale_subcursors(&op, &cl, &rl) {
@@ -1754,6 +1780,15 @@ impl Driver<'_> {
                 // of Rust are, which is correct.
                 for n in left {
                     if let Some((k, d)) = item_of(&rl, n) {
+                        if let Some(key) = self.missed.get(&n) {
+                            // The item of Rust must be the first one after
+                            // the key that the cursor searched for. C looks
+                            // it up.
+                            let op = format!("g:{n}:{MDB_SET_RANGE}:{key}");
+                            self.heal.push_back(op.clone());
+                            self.expect = Some((op, n, (k, d)));
+                            continue;
+                        }
                         self.heal.push_back(if self.dupsort {
                             format!("g:{n}:{MDB_GET_BOTH}:{k}:{d}")
                         } else {
@@ -1782,6 +1817,7 @@ impl Driver<'_> {
                 );
             }
         }
+        self.note_missed(&op, &cl);
         self.prev = Some((op, cl));
         self.i += 1;
         true
@@ -2199,6 +2235,8 @@ pub fn run_round_sized(
         prev: None,
         prev_raw: None,
         heal: Default::default(),
+        missed: Default::default(),
+        expect: None,
         i: 0,
         pending_c_line: None,
         c_dir: cdir.path().to_path_buf(),
@@ -2512,7 +2550,8 @@ fn stale_subcursors(op: &str, cl: &str, rl: &str) -> Option<Vec<usize>> {
 /// then before the next item. C leaves them on no item.
 ///
 /// Returns the cursors that differ only that way, if every difference is of
-/// that kind. `prev` is the agreed output of the step before.
+/// that kind. `prev` is the agreed output of the step before. The caller
+/// checks the item of Rust where it can ([`Driver::missed`]).
 fn left_behind(op: &str, prev: Option<&str>, cl: &str, rl: &str) -> Option<Vec<usize>> {
     if !(op.starts_with("cd:") || op.starts_with("d:")) {
         return None;

@@ -61,7 +61,7 @@
 use crate::cmp::CmpFn;
 use crate::consts::*;
 use crate::core::cursor_put::PutData;
-use crate::core::dbi::{Dbi, DB_DIRTY, DB_USRVALID, DB_VALID};
+use crate::core::dbi::{Dbi, DB_DIRTY, DB_NEW, DB_USRVALID, DB_VALID};
 use crate::core::dirty::PageSlot;
 use crate::core::env::Environment;
 use crate::core::page_ops;
@@ -348,7 +348,38 @@ impl<'env> RwTxn<'env> {
     /// process, as after any failed meta write. The file is consistent
     /// either way, and the commit of the next writer replaces the page
     /// (`docs/split-freelist-details.md`).
+    ///
+    /// # Before the write
+    ///
+    /// * With `PREV_SNAPSHOT` the newest snapshot is given up, if that was not
+    ///   done yet. The transaction may have changed only the flags of the
+    ///   main DB, and written no page. A failed write puts the old txnid of
+    ///   the page back, and that must not be the one of the newest snapshot
+    ///   (`KNOWN_C_BUGS.md` row 102).
+    /// * The handles of new databases get their flags
+    ///   ([`set_new_flags`](crate::core::dbi::DbiRegistry::set_new_flags)). They get the old ones back if the
+    ///   commit fails.
     pub(crate) fn write_meta(&mut self) -> Result<()> {
+        self.before_first_write()?;
+        let registry = &self.core.env.dbis;
+        let mut old = Vec::new();
+        for (i, e) in self.core.dbs.borrow().iter().enumerate() {
+            if e.state & DB_NEW != 0 {
+                let flags = registry.set_new_flags(i, e.seq, e.db.flags);
+                old.extend(flags.map(|flags| (i, e.seq, flags)));
+            }
+        }
+        let rc = self.write_meta_pages();
+        if rc.is_err() {
+            for (i, seq, flags) in old {
+                registry.set_new_flags(i, seq, flags);
+            }
+        }
+        rc
+    }
+
+    /// The writes of [`RwTxn::write_meta`].
+    fn write_meta_pages(&mut self) -> Result<()> {
         let env = self.core.env;
         let txnid = self.core.txnid;
         let began_as = self.w.split_from.unwrap_or(txnid);

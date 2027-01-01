@@ -19,7 +19,7 @@
 //! dumps of each other, is checked across processes in
 //! `interop/tests/incr10.rs`.
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Barrier};
 
@@ -1120,6 +1120,85 @@ fn dumps_back_to_back_commit_one_by_one() {
     let whole = target("whole");
     reopen(&whole).incr_load(&both[..]).unwrap();
     assert!(same_pages(&data(&whole), &data(&src)));
+}
+
+/// Output that runs a commit when the dump has begun with the data pages.
+struct CommitsDuringTheDump<'e> {
+    env: &'e Environment,
+    out: Vec<u8>,
+    value: usize,
+    done: bool,
+}
+
+impl Write for CommitsDuringTheDump<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.out.extend_from_slice(buf);
+        if !self.done && self.out.len() > 3 * 4096 {
+            self.done = true;
+            let mut txn = self.env.begin_rw_txn().unwrap();
+            for i in 0..1400 / (self.value / 4096 + 1) {
+                let key = format!("new{i:05}");
+                let value = vec![7; self.value];
+                txn.put(Dbi::MAIN, key.as_bytes(), &value, WriteFlags::empty())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A writer reuses freed overflow runs while the dump writes them. One of the
+/// runs crosses the end of the window that the dump reads. The length in the
+/// header of each record must still be the length of the record.
+#[test]
+fn a_freed_run_can_be_reused_during_the_dump() {
+    let none = WriteFlags::empty();
+    for value in [3000, 11000, 27000, 60000] {
+        let dir = tmp();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        let env = v10(4096).open(&src).unwrap();
+        let put = |key: &str, len: usize| {
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.put(Dbi::MAIN, key.as_bytes(), &vec![1; len], none)
+                .unwrap();
+            txn.commit().unwrap();
+        };
+        let big = |i: u32| format!("big{i:02}");
+        (0..12).for_each(|i| put(&big(i), 100 * 4096 - 100));
+        put("keep", 50_000);
+        let mut txn = env.begin_rw_txn().unwrap();
+        for i in 0..12 {
+            assert!(txn.del(Dbi::MAIN, big(i).as_bytes(), None).unwrap());
+        }
+        txn.commit().unwrap();
+        ["x", "y", "z"].into_iter().for_each(|k| put(k, 10));
+
+        let t1 = last_txnid(&env);
+        let mut out = CommitsDuringTheDump {
+            env: &env,
+            out: Vec::new(),
+            value,
+            done: false,
+        };
+        env.incr_dump(&mut out, 0).unwrap();
+        assert!(out.done && last_txnid(&env) > t1);
+
+        let dst = dir.path().join("dst");
+        std::fs::create_dir(&dst).unwrap();
+        let mut env = v10(4096).open(&dst).unwrap();
+        env.incr_load(&out.out[..]).unwrap();
+        assert_eq!(last_txnid(&env), t1, "value {value}");
+        let txn = env.begin_ro_txn().unwrap();
+        let keep = txn.get(Dbi::MAIN, b"keep").unwrap().unwrap();
+        assert!(keep.len() == 50_000 && keep.iter().all(|&b| b == 1));
+        assert_eq!(txn.stat(Dbi::MAIN).unwrap().entries, 4);
+    }
 }
 
 /// Input that panics at its end.
