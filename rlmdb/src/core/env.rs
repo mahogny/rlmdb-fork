@@ -765,6 +765,7 @@ impl Environment {
                 format,
                 write_map,
                 lock.as_ref(),
+                local.as_deref(),
                 || {
                     let newest =
                         read_header(&data_file, layout, Pick::Newest)?.ok_or(MdbError::Invalid)?;
@@ -1490,6 +1491,7 @@ impl Environment {
                 self.layout.format,
                 self.write_map(),
                 self.lock_region(),
+                self.local_shared(),
                 || self.published_meta().map(|m| m.txnid),
             )?;
         }
@@ -1840,7 +1842,8 @@ pub(crate) fn pick_index(metas: &[Meta; 2], pick: Pick) -> usize {
 ///
 /// An opener that holds the lock file exclusively has the environment to
 /// itself. Without a lock file, other processes are the job of the caller,
-/// as in C.
+/// as in C. The other `NO_LOCK` handles of the file in this process are kept
+/// from changing its length by `local` ([`LocalShared::lock_length`]).
 ///
 /// `newest_txnid` is for [`LockRegion::lock_writer`].
 fn extend_for_map(
@@ -1849,19 +1852,22 @@ fn extend_for_map(
     format: Format,
     write_map: bool,
     lock: Option<&LockRegion>,
+    local: Option<&LocalShared>,
     newest_txnid: impl FnOnce() -> Result<u64>,
 ) -> Result<()> {
     if !os::map_needs_file_length(format, write_map) {
         return Ok(());
     }
     extend_under(file, len as u64, || {
-        Ok(match lock.filter(|l| !l.is_exclusive()) {
+        let length = local.map(LocalShared::lock_length);
+        let writer = match lock.filter(|l| !l.is_exclusive()) {
             Some(lock) => {
                 lock.lock_writer(newest_txnid)?;
                 Some(WriterMutex(lock))
             }
             None => None,
-        })
+        };
+        Ok((length, writer))
     })
 }
 

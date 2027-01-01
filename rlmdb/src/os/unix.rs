@@ -293,6 +293,115 @@ pub fn set_nocache(file: &File) {
     }
 }
 
+/// Keeps a write to a closed pipe or socket from raising `SIGPIPE`, while
+/// it lives. The write then only returns `EPIPE`.
+///
+/// C does this for the writes of a compacting copy (`mdb_env_copythr`):
+///
+/// * On Apple's systems it sets `F_SETNOSIGPIPE` on the descriptor. So does
+///   this type, and sets it back at the end.
+/// * Elsewhere it blocks the signal in its writer thread. There is no such
+///   thread here, so the signal is blocked in the calling thread. One that
+///   the writes raised is taken before the mask is restored.
+pub struct NoSigpipe<'f> {
+    #[cfg(target_vendor = "apple")]
+    restore: Option<&'f File>,
+    /// The signal mask to restore. `None` if nothing was changed.
+    #[cfg(not(target_vendor = "apple"))]
+    restore: Option<libc::sigset_t>,
+    /// The mask belongs to the thread, so the value must stay on it.
+    _thread: std::marker::PhantomData<(&'f File, *const ())>,
+}
+
+impl<'f> NoSigpipe<'f> {
+    /// Starts for writes to `file` by the calling thread. Best effort, like
+    /// in C: if it fails, nothing changes.
+    #[cfg(target_vendor = "apple")]
+    pub fn new(file: &'f File) -> NoSigpipe<'f> {
+        let fd = file.as_raw_fd();
+        // SAFETY: the fd is valid. F_GETNOSIGPIPE takes no argument and
+        // F_SETNOSIGPIPE an int.
+        let set = unsafe {
+            libc::fcntl(fd, F_GETNOSIGPIPE) == 0 && libc::fcntl(fd, F_SETNOSIGPIPE, 1) == 0
+        };
+        NoSigpipe {
+            restore: set.then_some(file),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// Starts for writes to `file` by the calling thread. Best effort, like
+    /// in C: if it fails, nothing changes.
+    #[cfg(not(target_vendor = "apple"))]
+    pub fn new(_file: &'f File) -> NoSigpipe<'f> {
+        NoSigpipe {
+            restore: block_sigpipe(),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+/// `<sys/fcntl.h>` of Apple's systems. The `libc` crate lacks them.
+#[cfg(target_vendor = "apple")]
+const F_SETNOSIGPIPE: libc::c_int = 73;
+#[cfg(target_vendor = "apple")]
+const F_GETNOSIGPIPE: libc::c_int = 74;
+
+/// Blocks `SIGPIPE` in the calling thread and returns the mask from before.
+///
+/// Returns `None`, and changes nothing, if the signal is pending already.
+/// It is blocked then, and it is not ours to take.
+#[cfg(not(target_vendor = "apple"))]
+fn block_sigpipe() -> Option<libc::sigset_t> {
+    // SAFETY: a sigset_t is plain data, for which all zeros is a valid
+    // value. The pointers are to live local variables.
+    unsafe {
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigpending(&mut pending);
+        if libc::sigismember(&pending, libc::SIGPIPE) == 1 {
+            return None;
+        }
+        let mut block: libc::sigset_t = std::mem::zeroed();
+        let mut old: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut block);
+        libc::sigaddset(&mut block, libc::SIGPIPE);
+        (libc::pthread_sigmask(libc::SIG_BLOCK, &block, &mut old) == 0).then_some(old)
+    }
+}
+
+impl Drop for NoSigpipe<'_> {
+    #[cfg(target_vendor = "apple")]
+    fn drop(&mut self) {
+        if let Some(file) = self.restore {
+            // SAFETY: the fd is valid while `file` is borrowed.
+            unsafe {
+                libc::fcntl(file.as_raw_fd(), F_SETNOSIGPIPE, 0);
+            }
+        }
+    }
+
+    #[cfg(not(target_vendor = "apple"))]
+    fn drop(&mut self) {
+        let Some(old) = &self.restore else { return };
+        // SAFETY: as in `block_sigpipe`. SIGPIPE is blocked in this thread
+        // and was not pending when it was blocked. `sigwait` is called only
+        // if one is pending now. A write raises the signal for its own
+        // thread, so no other thread can take it first.
+        unsafe {
+            let mut pending: libc::sigset_t = std::mem::zeroed();
+            libc::sigpending(&mut pending);
+            if libc::sigismember(&pending, libc::SIGPIPE) == 1 {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                let mut sig = 0;
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGPIPE);
+                libc::sigwait(&set, &mut sig);
+            }
+            libc::pthread_sigmask(libc::SIG_SETMASK, old, std::ptr::null_mut());
+        }
+    }
+}
+
 /// Closes `file` and reports an error from `close`. The `Drop` of `File`
 /// ignores such an error, and `mdb_env_copy2` reports it.
 pub fn close(file: File) -> io::Result<()> {

@@ -665,7 +665,10 @@ mod imp {
             NamedSemaphore::unlink(&rname);
             NamedSemaphore::unlink(&wname);
             let rmutex = NamedSemaphore::open(rname, Some(mode))?;
-            let wmutex = NamedSemaphore::open(wname, Some(mode))?;
+            let wmutex = NamedSemaphore::open(wname, Some(mode)).inspect_err(|_| {
+                // Nobody else would remove the first one.
+                NamedSemaphore::unlink(&rmutex.name);
+            })?;
             Ok(SharedLocks::named(rmutex, wmutex))
         }
 

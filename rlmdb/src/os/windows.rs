@@ -612,6 +612,17 @@ pub fn fsync(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Keeps writes to a closed pipe from raising `SIGPIPE` on Unix. Windows has
+/// no such signal, so this does nothing.
+pub struct NoSigpipe;
+
+impl NoSigpipe {
+    /// Does nothing, see [`NoSigpipe`].
+    pub fn new(_file: &File) -> NoSigpipe {
+        NoSigpipe
+    }
+}
+
 /// Closes `file` and reports an error from `CloseHandle`. The `Drop` of
 /// `File` ignores such an error, and `mdb_env_copy2` reports it.
 pub fn close(file: File) -> io::Result<()> {

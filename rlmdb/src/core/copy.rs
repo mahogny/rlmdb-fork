@@ -143,6 +143,10 @@ impl Environment {
     fn copy_to_file(&self, file: &File, compact: bool) -> Result<()> {
         let mut out = file;
         if compact {
+            // As in C, a closed pipe is an error of a compacting copy and
+            // does not kill the process. A plain copy leaves SIGPIPE alone,
+            // in C and here.
+            let _no_sigpipe = os::NoSigpipe::new(file);
             self.copy_compact(&mut out)
         } else {
             self.copy_plain(&mut out)
@@ -178,6 +182,17 @@ impl Environment {
     pub(crate) fn begin_with_meta_pages(&self, metas: &mut [u8]) -> Result<RoTxn<'_>> {
         let ps = self.page_size();
         let metas = &mut metas[..2 * ps];
+        // The caller reads the file through its descriptor, where C reads
+        // its map. On OpenBSD the two do not share pages. Commits that were
+        // written through a writable map and not synced must reach the file
+        // first. Writers are kept out while this runs.
+        let sync_map = || -> Result<()> {
+            if os::MAP_NEEDS_INVALIDATE && self.write_map() {
+                let map = self.data_map();
+                map.sync(0, map.len(), false)?;
+            }
+            Ok(())
+        };
         Ok(match self.lock_region() {
             None => {
                 // No lock file. The in-process writer lock, which every
@@ -199,6 +214,7 @@ impl Environment {
                     None => None,
                 };
                 let txn = self.begin_ro_txn()?;
+                sync_map()?;
                 read_exact_at(self.data_file(), metas, 0)?;
                 txn
             }
@@ -211,6 +227,7 @@ impl Environment {
                 // pages; the read transaction must start after that.
                 lock.lock_writer(|| self.published_meta().map(|m| m.txnid))?;
                 let snapshot = inactive.renew_holding_writer().and_then(|txn| {
+                    sync_map()?;
                     read_exact_at(self.data_file(), metas, 0)?;
                     Ok(txn)
                 });

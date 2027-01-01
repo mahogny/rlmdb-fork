@@ -100,6 +100,14 @@ pub(crate) struct LocalShared {
     /// While one holder has it, nobody else in this process writes a meta
     /// page.
     writer: Mutex<()>,
+    /// Held while a handle extends the data file to its map size. The
+    /// length is read and set in two steps. Without this lock, a handle
+    /// with a smaller map could shorten the file that another handle has
+    /// just extended and mapped.
+    ///
+    /// `writer` would not do. `set_map_size` runs while a thread may hold
+    /// that one for a write transaction of another handle.
+    length: Mutex<()>,
     /// The last committed transaction (`mti_txnid`). Read transactions
     /// publish and pin it as they would the one of the lock file, see
     /// `RoTxn::take_snapshot`.
@@ -136,6 +144,7 @@ impl Default for LocalShared {
     fn default() -> Self {
         LocalShared {
             writer: Mutex::new(()),
+            length: Mutex::new(()),
             txnid: AtomicU64::new(TXNID_UNKNOWN),
             readers: LocalReaders::default(),
             pg_oldest: AtomicU64::new(0),
@@ -156,6 +165,11 @@ impl LocalShared {
             Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
             Err(TryLockError::WouldBlock) => None,
         }
+    }
+
+    /// Locks the length of the data file, for as long as the guard lives.
+    pub(crate) fn lock_length(&self) -> MutexGuard<'_, ()> {
+        self.length.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The last committed transaction of the file (`mti_txnid`).
