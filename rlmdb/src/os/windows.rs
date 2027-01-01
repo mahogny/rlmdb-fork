@@ -1444,8 +1444,8 @@ impl SharedMutex {
 
     /// Nothing to do. Windows gives the mutex of a thread that ended to
     /// the next waiter, and closing the handle needs no unlock.
-    pub fn release_if_owner_died(&self) -> bool {
-        false
+    pub fn try_lock_abandoned(&self) -> Option<LockStatus> {
+        None
     }
 
     /// Nothing to do. The waiter owns an abandoned mutex normally

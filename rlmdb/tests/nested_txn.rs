@@ -927,21 +927,15 @@ fn child_abort_closes_the_handle_of_a_database_only_the_child_had() {
     }
 }
 
-/// What the abort of row 19 still does in a nested transaction, for a
-/// database that another transaction deleted after its handle was opened.
-/// Here a read transaction on an older snapshot opened the handle. Another
-/// process could have deleted the database in the same way.
+/// A handle of a database that another transaction deleted after the handle
+/// was opened. Here a read transaction on an older snapshot opened the handle.
+/// Another process could have deleted the database in the same way.
 ///
-/// Once the child looked at the handle, its abort closes it. Then
-/// `create_db` in the parent creates the database afresh. It does not
-/// return a handle that names nothing, as C's `mdb_dbi_open` would, which
-/// finds the name open.
-///
-/// The parent has no live view of such a database. So this does not depend
-/// on which transaction registered the handle. Looking only at the handles
-/// registered in the child would keep this one open.
+/// A child looks at the handle and aborts. `create_db` in the parent then
+/// creates the database afresh. It does not return a handle that names nothing,
+/// as C's `mdb_dbi_open` would, which finds the name open.
 #[test]
-fn child_abort_closes_the_handle_of_a_database_deleted_elsewhere() {
+fn a_database_deleted_elsewhere_is_created_after_a_child_abort() {
     for format in [Format::V09, Format::V10] {
         let at = format!("{format:?}");
         let dir = common::tempdir();

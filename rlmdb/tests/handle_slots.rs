@@ -887,3 +887,85 @@ fn a_child_reopens_a_new_database_of_an_ancestor() {
         }
     }
 }
+
+/// A database is deleted while a reader with an older snapshot uses its
+/// handle. A write transaction looks at the handle and aborts. The handle stays
+/// open, and its number does not go to another database.
+#[test]
+fn an_abort_closes_no_handle_that_was_open_before() {
+    for nested in [false, true] {
+        let dir = common::tempdir();
+        let env = Environment::builder().max_dbs(8).open(dir.path()).unwrap();
+        let create = DatabaseFlags::CREATE;
+        for name in ["x", "y"] {
+            let db = env.create_db(Some(name), create).unwrap();
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.put(db, b"k", name.as_bytes(), WriteFlags::empty())
+                .unwrap();
+            txn.commit().unwrap();
+            env.close_db(db);
+        }
+        let old = env.begin_ro_txn().unwrap();
+        // The drop closes the handle of the writer. The reader opens its own,
+        // as if another process had deleted the database.
+        let mut txn = env.begin_rw_txn().unwrap();
+        let x = txn.open_db(Some("x")).unwrap();
+        txn.drop_db(x).unwrap();
+        txn.commit().unwrap();
+        let x = old.open_db(Some("x")).unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        if nested {
+            let child = txn.begin_nested_txn().unwrap();
+            assert!(child.get(x, b"k").is_err());
+            child.abort();
+        } else {
+            assert!(txn.get(x, b"k").is_err());
+        }
+        txn.abort();
+        assert_eq!(old.get(x, b"k").unwrap(), Some(&b"x"[..]), "{nested}");
+        let txn = env.begin_ro_txn().unwrap();
+        let y = txn.open_db(Some("y")).unwrap();
+        assert_ne!(x, y);
+        assert!(txn.get(x, b"k").is_err());
+    }
+}
+
+/// A reader opens a database from a snapshot in which it has other flags than
+/// now. Later transactions can still open and use the database.
+#[test]
+fn a_handle_of_an_old_reader_does_not_keep_its_flags() {
+    for reader_ends in [false, true] {
+        let dir = common::tempdir();
+        let env = Environment::builder().max_dbs(8).open(dir.path()).unwrap();
+        let create = DatabaseFlags::CREATE;
+        let v = env.create_db(Some("v"), create).unwrap();
+        let old = env.begin_ro_txn().unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.drop_db(v).unwrap();
+        let dup = create | DatabaseFlags::DUP_SORT;
+        let v = txn.create_db(Some("v"), dup).unwrap();
+        for data in [b"1", b"2"] {
+            txn.put(v, b"k", data, WriteFlags::empty()).unwrap();
+        }
+        txn.commit().unwrap();
+        env.close_db(v);
+        let h = old.open_db(Some("v")).unwrap();
+        assert_eq!(old.stat(h).unwrap().entries, 0);
+        let old = (!reader_ends).then_some(old);
+
+        let new = env.begin_ro_txn().unwrap();
+        let v = new.open_db(Some("v")).unwrap();
+        assert_eq!(new.stat(v).unwrap().entries, 2);
+        assert_eq!(new.db_flags(v).unwrap(), DatabaseFlags::DUP_SORT);
+        let mut txn = env.begin_rw_txn().unwrap();
+        let v = txn.create_db(Some("v"), dup).unwrap();
+        txn.put(v, b"k", b"3", WriteFlags::empty()).unwrap();
+        assert_eq!(txn.stat(v).unwrap().entries, 3);
+        txn.commit().unwrap();
+        if let Some(old) = old {
+            // The old reader goes on with what it has.
+            assert_eq!(old.stat(h).unwrap().entries, 0);
+            assert!(old.db_flags(h).unwrap().is_empty());
+        }
+    }
+}

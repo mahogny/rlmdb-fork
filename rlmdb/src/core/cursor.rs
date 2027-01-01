@@ -71,6 +71,11 @@ pub(crate) const C_DEL: u8 = 0x08;
 /// Not in C. Set by `mdb_cursor_del0` on a cursor that was on the deleted
 /// node, and read only later in the same call.
 pub(crate) const C_MOVED: u8 = 0x10;
+/// Not in C. Counts only together with `C_EOF`: the move off the end was
+/// `MDB_NEXT_NODUP`. So the cursor is also past the duplicates of its key that
+/// it has not returned. A put with the cursor clears it, and so does every get
+/// that can move the cursor, except a next move.
+pub(crate) const C_PAST_DUPS: u8 = 0x20;
 
 /// `MDB_PS_ROOTONLY`: stop at the root page.
 pub(crate) const PS_ROOTONLY: u8 = 2;
@@ -1272,6 +1277,7 @@ fn cursor_next_in<'t, const N: usize>(
         return cursor_first(txn, mc, mx);
     }
     let mp = mc.top_page_as(l);
+    let mut past_dups = false;
     if mc.flags & C_EOF != 0 {
         // C returns MDB_NOTFOUND at once for a cursor on the last item of
         // its page. In a write transaction the key may have got more
@@ -1283,9 +1289,15 @@ fn cursor_next_in<'t, const N: usize>(
             return Err(not_found());
         }
         mc.flags ^= C_EOF;
+        past_dups = mc.flags & C_PAST_DUPS != 0;
+        if past_dups && op == CursorOp::NextDup {
+            mc.flags |= C_EOF;
+            return Err(not_found());
+        }
     }
+    mc.flags &= !C_PAST_DUPS;
 
-    if u32::from(mc.db.flags) & MDB_DUPSORT != 0 {
+    if u32::from(mc.db.flags) & MDB_DUPSORT != 0 && !past_dups {
         // C reads NODEPTR(mp, ki) here without checking ki < NUMKEYS. The
         // cursor may sit past the end after a failed MDB_SET. We treat a
         // position past the end as an item without duplicates
@@ -1323,6 +1335,9 @@ fn cursor_next_in<'t, const N: usize>(
     } else if mc.ki_top() + 1 >= mp.num_keys() {
         if let Err(e) = mc.step(txn, true) {
             mc.flags |= C_EOF;
+            if past_dups || op == CursorOp::NextNoDup {
+                mc.flags |= C_PAST_DUPS;
+            }
             return Err(e);
         }
     } else {
@@ -1378,6 +1393,9 @@ fn cursor_prev_in<'t, const N: usize>(
     op: CursorOp,
     l: &'static Layout,
 ) -> Result<Kv<'t>> {
+    if mc.flags & C_DEL != 0 && op == CursorOp::PrevDup {
+        return Err(not_found());
+    }
     if !mc.is_initialized() {
         cursor_last(txn, mc, mx.as_deref_mut())?;
         mc.ki[mc.top] = mc.ki[mc.top].wrapping_add(1);

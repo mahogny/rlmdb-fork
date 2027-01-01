@@ -347,7 +347,7 @@ impl Environment {
     /// Returns the last committed txnid, which new read transactions
     /// take. It is `mti_txnid`. Without a lock file it is the state that
     /// the handles of the file in this process share.
-    fn published_txnid(&self) -> u64 {
+    pub(crate) fn published_txnid(&self) -> u64 {
         match self.readers() {
             ReaderTable::Shared(lock) => lock.txnid(),
             ReaderTable::Local(local) => local.txnid(),

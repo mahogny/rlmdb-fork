@@ -250,6 +250,14 @@ pub(crate) struct LockRegion {
     kept: Option<Box<KeptSlots>>,
 }
 
+/// What [`LockRegion::open`] has to know of the data file.
+pub(crate) struct DataFile<'a> {
+    /// The txnid of the newest snapshot in it, or 0.
+    pub(crate) newest_txnid: &'a dyn Fn() -> u64,
+    /// Whether the data file still fits the layout of the lock file.
+    pub(crate) check: &'a dyn Fn() -> Result<()>,
+}
+
 impl LockRegion {
     /// Opens the lock file at `path` and maps it, with the layout
     /// `layout`, as `mdb_env_setup_locks` does. The file is created if
@@ -302,7 +310,7 @@ impl LockRegion {
     ///
     /// # The last transaction
     ///
-    /// An exclusive opener writes `newest_txnid()` into `mti_txnid`. That
+    /// An exclusive opener writes [`DataFile::newest_txnid`] into `mti_txnid`. That
     /// must be the txnid of the newest snapshot in the data file, or 0 for
     /// a new one. The opener writes the value again when it shares the lock
     /// ([`LockRegion::downgrade`]).
@@ -311,6 +319,12 @@ impl LockRegion {
     /// opener that waited for the lock then attaches to the table as it is.
     /// C leaves 0 there. The process then reads the wrong snapshot, and its
     /// commits are lost or overwrite newer ones (`KNOWN_C_BUGS.md` row 94).
+    ///
+    /// # The format
+    ///
+    /// [`DataFile::check`] is called when the lock file is locked, before it is changed.
+    /// The process that created the data file is done with it then. An error
+    /// ends the open and leaves the lock file as it is.
     ///
     /// # Removed locks
     ///
@@ -325,7 +339,7 @@ impl LockRegion {
         max_readers: u32,
         read_only: bool,
         layout: &'static LockLayout,
-        newest_txnid: &dyn Fn() -> u64,
+        data: &DataFile<'_>,
         registration: &mut Registration,
     ) -> Result<Option<LockRegion>> {
         let mut retries = 0;
@@ -336,7 +350,7 @@ impl LockRegion {
                 max_readers,
                 read_only,
                 layout,
-                newest_txnid,
+                data,
                 registration,
             )? {
                 Attempt::Done(region) => return Ok(region),
@@ -360,7 +374,7 @@ impl LockRegion {
         max_readers: u32,
         read_only: bool,
         layout: &'static LockLayout,
-        newest_txnid: &dyn Fn() -> u64,
+        data: &DataFile<'_>,
         registration: &mut Registration,
     ) -> Result<Attempt> {
         let file = match os::env_file_options(
@@ -382,6 +396,8 @@ impl LockRegion {
                 false
             }
         };
+
+        (data.check)()?;
 
         let size = os::file_size(&file)? as usize;
         if exclusive && !Self::may_initialise(&file, size, layout)? {
@@ -421,7 +437,7 @@ impl LockRegion {
                 map.store_u32(TXNINFO_FORMAT, 0);
                 map.store_u32(TXNINFO_MAGIC, MDB_MAGIC);
             }
-            map.store_u64(layout.txnid, newest_txnid());
+            map.store_u64(layout.txnid, (data.newest_txnid)());
             let locks = SharedLocks::create(&map, &file, mode, layout)?;
             #[cfg(test)]
             if tests::FAIL_SET_UP.with(std::cell::Cell::get) {
@@ -553,11 +569,7 @@ impl LockRegion {
                 Ok(())
             }
             LockStatus::OwnerDied => {
-                let repaired = newest_txnid()
-                    .map(|t| self.set_txnid(t))
-                    .and_then(|()| self.reader_check0(false))
-                    .and_then(|_| m.mark_consistent().map_err(Error::from));
-                if let Err(e) = repaired {
+                if let Err(e) = self.repair_writer(newest_txnid) {
                     let _ = m.unlock();
                     return Err(e);
                 }
@@ -565,6 +577,14 @@ impl LockRegion {
                 Ok(())
             }
         }
+    }
+
+    /// The repair that [`LockRegion::lock_writer`] describes. The caller has
+    /// the writer mutex, and the previous owner died with it.
+    fn repair_writer(&self, newest_txnid: impl FnOnce() -> Result<u64>) -> Result<()> {
+        self.set_txnid(newest_txnid()?);
+        self.reader_check0(false)?;
+        Ok(self.locks().wmutex.mark_consistent()?)
     }
 
     /// Unlocks the writer mutex (`UNLOCK_MUTEX(env->me_wmutex)`). Must be
@@ -588,16 +608,30 @@ impl LockRegion {
     /// that its owner died, and is released like that. Another process may
     /// have repaired and locked it since. It is then not ours any more.
     ///
+    /// That process may also have died with the mutex, in the middle of a
+    /// commit. So the state is repaired before the release, with
+    /// `newest_txnid` as in [`LockRegion::lock_writer`].
+    ///
     /// If the thread still runs, the mapping and the descriptor are therefore
     /// leaked. The descriptor keeps the record locks of this process. This
     /// returns `true` then. The caller must see to it that this process
     /// does not open the lock file again.
-    pub(crate) fn abandon_writer(&self) -> bool {
+    pub(crate) fn abandon_writer(&self, newest_txnid: impl FnOnce() -> Result<u64>) -> bool {
         if !self.opened_here() || !self.writer_held.swap(false, Ordering::Relaxed) {
             return false;
         }
         let wmutex = &self.locks().wmutex;
-        let unlocked = wmutex.unlock().is_ok() || wmutex.release_if_owner_died();
+        let unlocked = wmutex.unlock().is_ok()
+            || match wmutex.try_lock_abandoned() {
+                Some(LockStatus::Acquired) => wmutex.unlock().is_ok(),
+                Some(LockStatus::OwnerDied) => {
+                    // Without the repair, the unlock makes the mutex unusable.
+                    // `lock_writer` does the same if its repair fails.
+                    let _ = self.repair_writer(newest_txnid);
+                    wmutex.unlock().is_ok()
+                }
+                None => false,
+            };
         let ended = || os::thread_has_ended(self.writer_thread.load(Ordering::Relaxed));
         if unlocked || self.layout.objects != LockObjects::PthreadMutexes || ended() {
             return false;
@@ -1308,7 +1342,11 @@ mod tests {
         layout: &'static LockLayout,
         reg: &mut Registration,
     ) -> Result<LockRegion> {
-        Ok(LockRegion::open(path, 0o644, 4, false, layout, &|| 0, reg)?.unwrap())
+        let data = DataFile {
+            newest_txnid: &|| 0,
+            check: &|| Ok(()),
+        };
+        Ok(LockRegion::open(path, 0o644, 4, false, layout, &data, reg)?.unwrap())
     }
 
     fn registration(lock_path: &Path) -> Registration {

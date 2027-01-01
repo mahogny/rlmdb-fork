@@ -239,6 +239,9 @@ Other differences:
   environment stays consistent either way (the tools are read-only or
   commit atomically). Windows has no `SIGPIPE`: there C `mdb_dump` writes
   on to a closed pipe and exits with 0, and so does the Rust one.
+* **`rlmdb_dump -f`** opens the output file after the environment, as C 1.0
+  does. C 0.9 opens it while it reads the options. A mistyped path then
+  empties an old dump.
 * **Write errors.** C ignores errors writing standard output (or the
   `-f` file of `mdb_dump`) and exits with 0. The Rust tools report them
   (`rlmdb_dump: <path>: No space left on device`, or

@@ -1092,6 +1092,9 @@ rlmdb refuses also under another name: a symlink, hard links of the
 environment's files, or a bind mount. It refuses before it touches the
 lock file.
 
+The files decide, not the path. If the directory of an open environment is
+renamed or deleted, a new environment can be opened at the old path.
+
 The exception is `MDB_NOLOCK`. Its handles share one in-process reader
 table and writer lock (see
 [Several handles and `dlopen`](#several-handles-and-dlopen)).
@@ -1347,7 +1350,10 @@ With C:
   handle** looks the database up in the transaction. If it does not exist
   there, the call creates it with `MDB_CREATE`, and returns `MDB_NOTFOUND`
   without. C returns the handle, and its first use fails
-  ([row 99](../KNOWN_C_BUGS.md#row-99)).
+  ([row 99](../KNOWN_C_BUGS.md#row-99)). If the database was created again
+  with other flags, the handle gets the new flags. In C every use fails with
+  `MDB_INCOMPATIBLE` until the handle is closed. Here that is so only for
+  transactions with an older snapshot than the one the flags are from.
 * <a id="diff-dbi-closed"></a>**A handle closed while a transaction uses
   it** gives `MDB_BAD_DBI` in that transaction. It does so also when
   another database has got the number of the handle since. In C the

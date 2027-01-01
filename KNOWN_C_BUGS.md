@@ -139,6 +139,7 @@ leave the rest to the section.
 | [106](#row-106) | 1.0 `mdb_env_incr_dumpfd` | After a rollback, a loaded dump can be rolled back to a damaged snapshot. | Dumps the undone meta page. | See details |
 | [107](#row-107) | `mdb_env_write_meta` | A failed commit leaves a previous snapshot that never existed. | Puts the old page back. | None |
 | [108](#row-108) | `mdb_page_alloc`, `mdb_freelist_save` | A damaged free-list key 0 is read twice; live pages are reused. | `MDB_CORRUPTED` | None |
+| [109](#row-109) | `mdb_cursor_close` (1.0) | Closing a read cursor after its transaction ended reads freed memory. | Closes it. | None |
 
 ## Details
 
@@ -555,46 +556,22 @@ C reads the DB record from the main DB, but the record is only written
 back there at commit. The changes of the transaction to that database
 are lost, and its new pages leak.
 
-**What rlmdb does.** (a) An abort closes the handles that name a
-database which does not exist in the state that the abort reverts to.
-Such a database is either one that the transaction created after the
-first handle was closed, or one that another process deleted. To find
-them, the abort looks up every handle that the transaction looked at in
-the main DB of that state.
+**What rlmdb does.** (a) An abort closes the handles that the transaction
+opened, or a committed child of it, if their database does not exist in the
+state that the abort reverts to. To find them, the abort looks these handles
+up in the main DB of that state.
 
 The abort of a nested transaction skips the handles of the databases of
-which its parent has a live view. A live view means three things:
+which its parent has a live view. These belong to the parent.
 
-* the registration is the same,
-* the parent has read or written the record, and
-* the record is not `DB_STALE`.
+A handle that was open before the transaction stays open, as in C. Another
+process may have deleted its database. But a reader with an older snapshot
+may still use the handle. rlmdb once closed it. The next database that was
+opened then got the same number, and a program that still had the number
+read the wrong database.
 
-These handles belong to the parent and stay open, as in C.
-
-This matters in a 0.9 file whose main DB the parent emptied
-([row 21](#row-21)). There the skip keeps the handles whose records the
-commit of the parent writes back. The lookup once closed them, and the
-commit failed with `MDB_BAD_DBI`.
-
-The main DB can be out of order. Causes are a comparator that changed
-between opens, a damaged file, or the leaf that a C writer leaves with
-[row 58](#row-58). The lookup can then miss a database that the parent
-changed. Closing its handle once made the commit of the parent fail with
-`MDB_BAD_DBI`. Once a new database had taken the slot, it instead lost
-the parent's changes and leaked their pages. The fuzzer of the Go port
-found this.
-
-Only in such a main DB does a difference remain. The lookup can miss the
-handle of a database whose record the parent has not read in the
-transaction, or a handle of a top-level transaction. Rust then closes the
-handle. C keeps it open and looks it up with the same search when it is
-next used. Nothing is lost, because the transaction that aborts discards
-its changes, and the parent made none.
-
-Looking up only the handles registered in the child would close that
-gap. But then the handle of a database that another process deleted
-would stay open after the abort of the child. `create_db` would return
-that handle instead of creating the database again.
+Such a handle does no harm, because an open looks the database up
+([row 99](#row-99)).
 
 (b) A name is reopened in the slot of the transaction's live view of it,
 and the view is kept.
@@ -603,8 +580,8 @@ and the view is kept.
 process. Rust writes the actual state of the transaction where C would
 lose data and leak pages.
 
-In a main DB out of order, the abort of a nested transaction and the
-commit after it leave the file that C leaves.
+In a main DB out of order ([row 58](#row-58)), the abort of a nested
+transaction and the commit after it leave the file that C leaves.
 
 **Tests.**
 
@@ -613,7 +590,9 @@ commit after it leave the file that C leaves.
 * `rlmdb/tests/nested_txn.rs`,
   `child_abort_keeps_parent_handles_in_unsorted_main`, in both formats.
 * `rlmdb/tests/nested_txn.rs`, `child_abort_closes_*`, for what the abort
-  still closes, in both formats.
+  closes, in both formats.
+* `rlmdb/tests/handle_slots.rs`,
+  `an_abort_closes_no_handle_that_was_open_before`.
 * `rlmdb/tests/nested_txn.rs`,
   `child_abort_keeps_handles_after_the_parent_emptied_the_main_db`.
 
@@ -808,7 +787,8 @@ sub-cursor that has the mark back by a page, and the mark stays. The next
 **What rlmdb does.** `C_EOF` is only a hint:
 
 * `MDB_NEXT` looks for a next item, unless the cursor is past the end of
-  its page.
+  its page. After an `MDB_NEXT_NODUP` that found no further key, it looks
+  only for a further key, and not for the other duplicates of the last one.
 * `MDB_GET_MULTIPLE` fetches if the sub-cursor is on an item. It also
   fetches when the sub-cursor is past the end of its page, but only
   without `C_EOF`, as C does. For example, after a failed `MDB_GET_BOTH`
@@ -837,12 +817,21 @@ it.
 **What C does.** The mark `C_DEL` is meant for the cursors that the
 delete moved. C sets it on more cursors than those, and it can outlive
 its purpose. Then `MDB_NEXT` or `MDB_NEXT_DUP` returns the current item
-of the cursor again. Two cases are known:
+of the cursor again. Three cases are known:
 
 * A cursor is on a key with duplicates. A delete happens earlier in the
   same leaf page, through another cursor or through `mdb_del`.
 * A delete moves a cursor onto a key with a single item. Then another
   cursor gives that key a second item.
+* A cursor deletes its item. A put with it and `MDB_NOOVERWRITE` is then
+  refused, because the key exists. The put has moved the cursor to that key.
+  `MDB_NEXT_DUP` can also return `MDB_NOTFOUND` here, although there is
+  another duplicate.
+
+The mark can also be lost too early. A cursor deletes the last item of a key
+and is then before the next key. `MDB_NEXT_DUP` or `MDB_PREV_DUP` returns
+`MDB_NOTFOUND`, which is right, but clears the mark. `MDB_NEXT` then skips an
+item.
 
 An `MDB_GET_CURRENT` in between clears the mark. `MDB_FIRST_DUP` does not,
 so `MDB_NEXT` after a delete and an `MDB_FIRST_DUP` returns the first item
@@ -852,7 +841,8 @@ again.
 `MDB_NEXT_MULTIPLE` then returns the page that `MDB_GET_MULTIPLE` returned.
 
 **What rlmdb does.** `MDB_FIRST_DUP`, `MDB_LAST_DUP` and
-`MDB_GET_MULTIPLE` clear the mark. Only the cursors that the delete moved
+`MDB_GET_MULTIPLE` clear the mark, and so does a refused put. `MDB_NEXT_DUP`
+and `MDB_PREV_DUP` keep it if they find nothing. Only the cursors that the delete moved
 onto a node get the mark. `xcursor_init2` sets the flags of the sub-cursor anew. It
 sets `C_DEL` only if the main cursor itself sits before the item after a
 delete. A move that enters a sub-cursor that a failed search reset also
@@ -4136,6 +4126,21 @@ allocation, for `Environment::freelist` and for the compacting copy.
 
 **Tests.** `rlmdb/tests/write_review.rs`,
 `a_free_list_record_with_key_0_is_refused`.
+
+<a id="row-109"></a>
+### Row 109: `mdb_cursor_close` reads a transaction that was freed
+
+**Where in C.** LMDB 1.0, `mdb.c`, `mdb_cursor_close` (line 9825). The macro
+that it uses first (line 2388) reads `mc->mc_txn->mt_env`.
+
+**What C does.** A cursor of a read transaction may be closed after the
+transaction ended. `lmdb.h` allows that, and a comment in the function says
+that the transaction must not be touched then. But the macro reads it. If the
+transaction was freed, the program can crash.
+
+**What rlmdb does.** The cursor does not need its transaction, and is closed.
+
+**Interop impact.** None.
 
 ## LMDB 1.0
 

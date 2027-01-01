@@ -49,7 +49,7 @@ use std::cmp::Ordering;
 use crate::cmp::Comparator;
 use crate::consts::*;
 use crate::core::cursor::{
-    corrupted, cursor_last_for_append, cursor_set, CursorOp, C_DEL, C_INITIALIZED,
+    corrupted, cursor_last_for_append, cursor_set, CursorOp, C_DEL, C_INITIALIZED, C_PAST_DUPS,
 };
 use crate::core::dbi::DB_DIRTY;
 use crate::core::freelist::PageInit;
@@ -477,6 +477,7 @@ impl<'env> RwTxn<'env> {
             return Err(MdbError::BadValSize.into());
         }
 
+        self.cur_mut(mc).flags &= !C_PAST_DUPS;
         let pos = self.put_position(mc, key, &db, flags)?;
         if self.cur(mc).flags & C_DEL != 0 {
             self.cur_mut(mc).flags ^= C_DEL;
@@ -675,7 +676,13 @@ impl<'env> RwTxn<'env> {
             }
         };
         match found {
-            true if flags & MDB_NOOVERWRITE != 0 => Err(MdbError::KeyExist.into()),
+            true if flags & MDB_NOOVERWRITE != 0 => {
+                // The cursor is on the item that is in the way. A mark from
+                // an earlier delete is about the place it left
+                // (KNOWN_C_BUGS.md row 29).
+                self.cur_mut(mc).flags &= !C_DEL;
+                Err(MdbError::KeyExist.into())
+            }
             true => Ok(Pos::Found),
             false => Ok(Pos::NotFound),
         }

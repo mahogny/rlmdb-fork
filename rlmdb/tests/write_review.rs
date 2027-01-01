@@ -1929,7 +1929,9 @@ fn a_free_list_record_with_key_0_is_refused() {
     let mut patched = 0;
     for at in (2 * ps..file.len() - 16).step_by(2) {
         let node = &mut file[at..at + 16];
-        if node[2..8] == [0, 0, 0, 0, 8, 0] && node[8..] == first {
+        // With small pages the record is on overflow pages (`F_BIGDATA`, 1).
+        let flags = node[4];
+        if node[2..4] == [0, 0] && flags <= 1 && node[5..8] == [0, 8, 0] && node[8..] == first {
             node[8..].fill(0);
             patched += 1;
         }
@@ -1943,4 +1945,105 @@ fn a_free_list_record_with_key_0_is_refused() {
     let put = txn.put(Dbi::MAIN, b"k", b"v", WriteFlags::empty());
     let done = put.and_then(|()| txn.commit());
     assert_eq!(done.unwrap_err().to_err_code(), corrupted);
+}
+
+/// A cursor deletes an item, and a put with it is refused because the key
+/// exists. The cursor is then on that key, and the next item is the one after
+/// it (KNOWN_C_BUGS.md row 29).
+#[test]
+fn next_after_a_delete_and_a_refused_put() {
+    for dups in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let mut txn = env.begin_rw_txn().unwrap();
+        let db = dupsort_txn_db(&mut txn);
+        for k in ["a", "b", "c", "d", "e"] {
+            txn.put(db, k.as_bytes(), b"1", WriteFlags::empty())
+                .unwrap();
+        }
+        if dups {
+            txn.put(db, b"d", b"2", WriteFlags::empty()).unwrap();
+        }
+        for op in [CursorOp::Next, CursorOp::NextNoDup, CursorOp::NextDup] {
+            let mut txn = txn.begin_nested_txn().unwrap();
+            let c = txn.open_cursor(db).unwrap();
+            txn.cursor_get(c, Some(b"b"), None, CursorOp::Set).unwrap();
+            txn.cursor_del(c, WriteFlags::empty()).unwrap();
+            let put = txn.cursor_put(c, b"d", b"9", WriteFlags::NO_OVERWRITE);
+            let exists = rlmdb::MdbError::KeyExist.to_err_code();
+            assert_eq!(put.unwrap_err().to_err_code(), exists);
+            let want = match op {
+                CursorOp::NextNoDup => item("e", "1"),
+                _ if dups => item("d", "2"),
+                CursorOp::NextDup => None,
+                _ => item("e", "1"),
+            };
+            assert_eq!(get(&mut txn, c, op), want, "{op:?}, duplicates: {dups}");
+        }
+    }
+}
+
+/// After the delete of a key, the cursor is before the next one. There are no
+/// duplicates to move to, and asking for one does not lose the place.
+#[test]
+fn a_move_in_the_duplicates_after_a_delete_keeps_the_place() {
+    for dups in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let mut txn = env.begin_rw_txn().unwrap();
+        let db = dupsort_txn_db(&mut txn);
+        for k in ["a", "b", "c", "d"] {
+            txn.put(db, k.as_bytes(), b"1", WriteFlags::empty())
+                .unwrap();
+        }
+        if dups {
+            txn.put(db, b"c", b"2", WriteFlags::empty()).unwrap();
+        }
+        for op in [CursorOp::NextDup, CursorOp::PrevDup] {
+            let mut txn = txn.begin_nested_txn().unwrap();
+            let c = txn.open_cursor(db).unwrap();
+            txn.cursor_get(c, Some(b"b"), None, CursorOp::Set).unwrap();
+            txn.cursor_del(c, WriteFlags::empty()).unwrap();
+            assert_eq!(get(&mut txn, c, op), None);
+            assert_eq!(get(&mut txn, c, op), None);
+            assert_eq!(get(&mut txn, c, CursorOp::Next), item("c", "1"), "{op:?}");
+            let next = if dups { item("c", "2") } else { item("d", "1") };
+            assert_eq!(get(&mut txn, c, CursorOp::Next), next, "{op:?}");
+        }
+    }
+}
+
+/// `MDB_NEXT_NODUP` finds no further key. The cursor is then past the
+/// duplicates of its key too, as in C. Other moves go back to them.
+#[test]
+fn next_after_the_last_key_returns_no_duplicate() {
+    let dir = common::tempdir();
+    let env = env(dir.path());
+    let mut txn = env.begin_rw_txn().unwrap();
+    let db = dupsort_txn_db(&mut txn);
+    for (k, v) in [("a", "1"), ("b", "1"), ("b", "2"), ("b", "3")] {
+        txn.put(db, k.as_bytes(), v.as_bytes(), WriteFlags::empty())
+            .unwrap();
+    }
+    let c = txn.open_cursor(db).unwrap();
+    for op in [CursorOp::Next, CursorOp::NextDup, CursorOp::NextNoDup] {
+        txn.cursor_get(c, Some(b"b"), None, CursorOp::Set).unwrap();
+        assert_eq!(get(&mut txn, c, CursorOp::NextNoDup), None);
+        assert_eq!(get(&mut txn, c, op), None, "{op:?}");
+        assert_eq!(get(&mut txn, c, CursorOp::GetCurrent), item("b", "1"));
+        assert_eq!(get(&mut txn, c, op), None, "{op:?}");
+        assert!(get(&mut txn, c, CursorOp::FirstDup).is_some());
+        assert_eq!(get(&mut txn, c, CursorOp::Next), item("b", "2"));
+    }
+    // A new key after the end is still found (KNOWN_C_BUGS.md row 28).
+    txn.cursor_get(c, Some(b"b"), None, CursorOp::Set).unwrap();
+    assert_eq!(get(&mut txn, c, CursorOp::NextNoDup), None);
+    txn.put(db, b"c", b"1", WriteFlags::empty()).unwrap();
+    assert_eq!(get(&mut txn, c, CursorOp::Next), item("c", "1"));
+    txn.del(db, b"c", None).unwrap();
+    // A put moves the cursor, so the duplicates after it count again.
+    txn.cursor_get(c, Some(b"b"), None, CursorOp::Set).unwrap();
+    assert_eq!(get(&mut txn, c, CursorOp::NextNoDup), None);
+    txn.cursor_put(c, b"b", b"15", WriteFlags::empty()).unwrap();
+    assert_eq!(get(&mut txn, c, CursorOp::Next), item("b", "2"));
 }

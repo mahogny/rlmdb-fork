@@ -43,7 +43,12 @@
 //!
 //! There are three keys. Each is claimed before the step it guards.
 //!
-//! 1. **The canonical path** is claimed first, before any file is opened.
+//! 1. **The canonical path** is claimed first, before any file is opened. It
+//!    is given back when the open is done
+//!    ([`Registration::release_path`]). It keeps two opens of a new
+//!    environment apart, which has no files yet. After that the files say
+//!    what is open. The directory can have been renamed or deleted since,
+//!    and its path can name another environment.
 //! 2. **The identity of the data file**, its device and inode, is claimed
 //!    as soon as the file is open, before the lock file is touched. It
 //!    recognises one file under other names: symlinks, the data file
@@ -457,7 +462,8 @@ pub(crate) fn dispose(file: File) {
 /// file of the environment is closed.
 #[derive(Debug)]
 pub(crate) struct Registration {
-    path: PathBuf,
+    /// The canonical path, until the open is done.
+    path: Option<PathBuf>,
     /// The data file. Normally there is one. There is a second one if the
     /// name led to another file when the data file was opened again.
     data: Vec<FileId>,
@@ -472,19 +478,26 @@ impl Registration {
     /// canonical form of `path`, see [`canonical_key`]. The claim is
     /// shared for a `NO_LOCK` open (`shared`).
     ///
-    /// Returns [`Error::EnvAlreadyOpened`] if the process has the path
-    /// open with a lock file. It returns the same if the process has the
-    /// path open at all and this open uses a lock file.
+    /// Returns [`Error::EnvAlreadyOpened`] if another thread is opening the
+    /// path now and one of the two opens uses a lock file.
     pub(crate) fn claim_path(path: &Path, no_sub_dir: bool, shared: bool) -> Result<Registration> {
         let key = canonical_key(path, no_sub_dir)?;
         claim(&mut registry().paths, key.clone(), shared, || ())?;
         Ok(Registration {
-            path: key,
+            path: Some(key),
             data: Vec::new(),
             lock: None,
             shared,
             leaked: false,
         })
+    }
+
+    /// The last step of an open, when its files are claimed. Gives the path
+    /// back.
+    pub(crate) fn release_path(&mut self) {
+        if let Some(path) = self.path.take() {
+            release(&mut registry().paths, &path);
+        }
     }
 
     /// Claims `data_file`, which was just opened, as
@@ -551,14 +564,6 @@ impl Registration {
     /// the file.
     pub(crate) fn share(&self, state: &Arc<LocalShared>) {
         let mut reg = registry();
-        if let Some(u) = reg.paths.get_mut(&self.path) {
-            if matches!(u, Use::Exclusive) {
-                *u = Use::Shared {
-                    handles: 1,
-                    state: (),
-                };
-            }
-        }
         for id in &self.data {
             if let Some(u) = reg.files.get_mut(id) {
                 if matches!(u, Use::Exclusive) {
@@ -604,7 +609,9 @@ impl Drop for Registration {
         }
         let mut reg = registry();
         let reg = &mut *reg;
-        release(&mut reg.paths, &self.path);
+        if let Some(path) = &self.path {
+            release(&mut reg.paths, path);
+        }
         for id in self.data.iter().chain(&self.lock) {
             release(&mut reg.files, id);
             if !reg.files.contains_key(id) {
@@ -691,16 +698,14 @@ mod tests {
         }
     }
 
-    /// How many handles have the data file of `dir` open, if any. The
-    /// result is the number of path claims and the number of file claims.
-    /// Each is 0 for an exclusive claim.
-    fn claims(dir: &Path) -> Option<(usize, usize)> {
+    /// How many handles have the data file of `dir` open, if any. It is 0 for
+    /// an exclusive claim. The path is not claimed once an open is done.
+    fn claims(dir: &Path) -> Option<usize> {
         let reg = registry();
-        let path = reg.paths.get(&dir.canonicalize().unwrap())?;
+        assert!(!reg.paths.contains_key(&dir.canonicalize().unwrap()));
         let (dev, ino) = crate::os::file_id(&File::open(dir.join("data.mdb")).unwrap()).unwrap();
         let id = FileId { dev, ino };
-        let file = reg.files.get(&id)?;
-        Some((handles(path), handles(file)))
+        reg.files.get(&id).map(handles)
     }
 
     #[test]
@@ -714,7 +719,7 @@ mod tests {
         };
         let a = open();
         let b = open();
-        assert_eq!(claims(dir.path()), Some((2, 2)));
+        assert_eq!(claims(dir.path()), Some(2));
         let (Some(la), Some(lb)) = (a.local_shared(), b.local_shared()) else {
             panic!("NO_LOCK handles without the shared state");
         };
@@ -723,12 +728,12 @@ mod tests {
         assert_eq!(b.in_memory_readers(), Some(1));
         drop(txn);
         drop(a);
-        assert_eq!(claims(dir.path()), Some((1, 1)));
+        assert_eq!(claims(dir.path()), Some(1));
         drop(b);
         assert_eq!(claims(dir.path()), None);
         // A later handle starts afresh.
         let c = open();
-        assert_eq!(claims(dir.path()), Some((1, 1)));
+        assert_eq!(claims(dir.path()), Some(1));
         assert_eq!(c.in_memory_readers(), Some(0));
     }
 
@@ -772,7 +777,7 @@ mod tests {
             .flags(no_lock | no_sub_dir)
             .open(&hard)
             .unwrap();
-        assert_eq!(claims(&env_dir), Some((2, 4)));
+        assert_eq!(claims(&env_dir), Some(4));
         assert!(std::ptr::eq(
             a.local_shared().unwrap(),
             d.local_shared().unwrap()

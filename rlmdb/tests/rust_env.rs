@@ -936,3 +936,48 @@ fn lock_file_beyond_the_reader_limit_is_attached_to() {
         );
     }
 }
+
+/// The directory or file of an open environment is renamed. A new environment
+/// at the old path is another one, and can be opened next to it.
+#[cfg(unix)]
+#[test]
+fn a_new_environment_where_an_open_one_was() {
+    for no_sub_dir in [false, true] {
+        let dir = common::tempdir();
+        let path = dir.path().join("env");
+        let open = || {
+            let mut b = Environment::builder();
+            if no_sub_dir {
+                b.flags(EnvironmentFlags::NO_SUB_DIR);
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            b.open(&path)
+        };
+        let old = open().unwrap();
+        std::fs::rename(&path, dir.path().join("old")).unwrap();
+        if no_sub_dir {
+            let lock = |name: &str| dir.path().join(name);
+            std::fs::rename(lock("env-lock"), lock("old-lock")).unwrap();
+        }
+        let new = open().unwrap();
+        for (env, v) in [(&old, b"old"), (&new, b"new")] {
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.put(Dbi::MAIN, b"k", v, WriteFlags::empty()).unwrap();
+            txn.commit().unwrap();
+        }
+        for (env, v) in [(&old, b"old"), (&new, b"new")] {
+            let txn = env.begin_ro_txn().unwrap();
+            assert_eq!(txn.get(Dbi::MAIN, b"k").unwrap(), Some(&v[..]));
+        }
+        // Each is still refused under its own name.
+        for name in ["env", "old"] {
+            let mut b = Environment::builder();
+            if no_sub_dir {
+                b.flags(EnvironmentFlags::NO_SUB_DIR);
+            }
+            let again = b.open(dir.path().join(name));
+            assert!(matches!(again, Err(rlmdb::Error::EnvAlreadyOpened)));
+        }
+    }
+}

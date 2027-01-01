@@ -110,7 +110,7 @@ struct Options {
     subname: Option<Vec<u8>>,
     /// `-i`: the incremental dump since this txnid (never 0).
     txnid: Option<u64>,
-    /// `-f` with `-i`: the file for the incremental dump.
+    /// `-f`: the output file.
     outname: Option<Vec<u8>>,
 }
 
@@ -120,17 +120,6 @@ pub fn run(tool: &mut Tool, args: &[Vec<u8>]) -> i32 {
         return tool.usage(SYNOPSIS);
     }
     let mut o = Options::default();
-    // With -i anywhere, -f names the file of the incremental dump, which
-    // C 1.0 opens after the environment. Without -i, the tool of C 0.9
-    // reopens standard output on it at once.
-    let incremental = {
-        let mut scan = GetOpt::new(args, OPTSTRING);
-        let mut found = false;
-        while let Some(opt) = scan.next() {
-            found |= matches!(opt, Opt::Arg(b'i', _));
-        }
-        found
-    };
     let mut getopt = GetOpt::new(args, OPTSTRING);
     while let Some(opt) = getopt.next() {
         match opt {
@@ -144,7 +133,9 @@ pub fn run(tool: &mut Tool, args: &[Vec<u8>]) -> i32 {
                 }
                 o.all_dbs += 1;
             }
-            Opt::Arg(b'f', path) if incremental => o.outname = Some(path),
+            // As in C 1.0, the file is opened after the environment. C 0.9
+            // opens it here, and so empties it also if the dump then fails.
+            Opt::Arg(b'f', path) => o.outname = Some(path),
             Opt::Arg(b'i', arg) => match scan_size(&arg) {
                 Some(txnid) if txnid != 0 => o.txnid = Some(txnid),
                 _ => {
@@ -155,21 +146,6 @@ pub fn run(tool: &mut Tool, args: &[Vec<u8>]) -> i32 {
                     return EXIT_FAILURE;
                 }
             },
-            Opt::Arg(b'f', path) => {
-                // freopen(optarg, "w", stdout)
-                let mut opts = OpenOptions::new();
-                opts.write(true).create(true).truncate(true);
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o666);
-                match opts.open(path_of(&path)) {
-                    Ok(file) => tool.out = Output::file(file),
-                    Err(e) => {
-                        let text = strerror(crt_errno(&e));
-                        tool.eprint_prog(&[&path, b": reopen: ", text.as_bytes(), b"\n"]);
-                        return EXIT_FAILURE;
-                    }
-                }
-            }
             Opt::Flag(b'n') => o.no_sub_dir = true,
             Opt::Flag(b'p') => o.print = true,
             Opt::Flag(b'v') => o.prev_snapshot = true,
@@ -223,6 +199,21 @@ pub fn run(tool: &mut Tool, args: &[Vec<u8>]) -> i32 {
                 EXIT_FAILURE
             }
         };
+    }
+    if let Some(path) = &o.outname {
+        // freopen(outname, "w", stdout)
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o666);
+        match opts.open(path_of(path)) {
+            Ok(file) => tool.out = Output::file(file),
+            Err(e) => {
+                let text = strerror(crt_errno(&e));
+                tool.eprint_prog(&[path, b": reopen: ", text.as_bytes(), b"\n"]);
+                return EXIT_FAILURE;
+            }
+        }
     }
     let txn = match env.begin_ro_txn() {
         Ok(t) => t,

@@ -104,6 +104,12 @@ pub(crate) const DB_DUPDATA: u8 = 0x20;
 /// the handle for other transactions.
 pub(crate) const DB_NEW_ABOVE: u8 = 0x40;
 
+/// State bit of a view: this transaction, or a nested one that committed
+/// into it, put the handle into the table of the environment. C has no such
+/// bit. An abort may close only such handles
+/// ([`RwTxn::close_vanished_handles`](crate::core::RwTxn)).
+pub(crate) const DB_OPENED: u8 = 0x80;
+
 /// One slot of the environment's DBI table (`me_dbxs[i]` + `me_dbflags[i]`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DbiSlot {
@@ -111,6 +117,9 @@ pub(crate) struct DbiSlot {
     pub(crate) name: Option<Box<[u8]>>,
     /// Persistent flags (`me_dbflags & PERSISTENT_FLAGS`).
     pub(crate) flags: u16,
+    /// The txnid of the snapshot that `flags` was read from. See
+    /// [`DbiRegistry::renew_flags`].
+    pub(crate) flags_from: u64,
     /// `MDB_VALID`. A slot reserved by a write transaction for a database it
     /// created stays invalid for other transactions until the commit.
     pub(crate) valid: bool,
@@ -415,7 +424,9 @@ impl DbiRegistry {
     /// database was then dropped and created again by the writer, while a
     /// reader had opened it from an older snapshot. The handle is the
     /// reader's.
-    pub(crate) fn finish_new(&self, i: usize, seq: u32, keep: bool, flags: u16) {
+    ///
+    /// `txnid` is the one of the transaction.
+    pub(crate) fn finish_new(&self, i: usize, seq: u32, keep: bool, flags: u16, txnid: u64) {
         let mut slots = self.write();
         let Some(slot) = slots.slot_mut(i).filter(|s| s.name.is_some()) else {
             return;
@@ -425,6 +436,7 @@ impl DbiRegistry {
         }
         if keep {
             slot.flags = (u32::from(flags) & PERSISTENT_FLAGS) as u16;
+            slot.flags_from = txnid;
             slot.valid = true;
         } else if !slot.valid {
             *slot = DbiSlot::default();
@@ -448,6 +460,41 @@ impl DbiRegistry {
         }
         let new = (u32::from(flags) & PERSISTENT_FLAGS) as u16;
         Some(std::mem::replace(&mut slot.flags, new))
+    }
+
+    /// Gives slot `i` the flags `flags`, which the snapshot `txnid` has for
+    /// its database. Returns the comparators that follow from them.
+    ///
+    /// The flags of a slot can be out of date. Another process may have
+    /// created the database again with other flags. Or a reader opened the
+    /// handle from an older snapshot, in which the database had other flags.
+    ///
+    /// The result is `None`, and the slot is left alone, if:
+    ///
+    /// * its flags are from a newer snapshot,
+    /// * it no longer has the sequence number `seq`.
+    ///
+    /// `newest` is the txnid of the last commit. Flags from a later snapshot
+    /// are from one that was rolled back, so they do not count.
+    ///
+    /// The sequence number stays. A transaction that has read the record of
+    /// the database goes on with the flags in its own view.
+    fn renew_flags(
+        &self,
+        i: usize,
+        seq: u32,
+        flags: u16,
+        txnid: u64,
+        newest: u64,
+    ) -> Option<(Comparator, Option<Comparator>)> {
+        let mut slots = self.write();
+        let slot = slots.slot_mut(i).filter(|s| s.name.is_some())?;
+        if self.seq(i) != seq || (slot.flags_from > txnid && slot.flags_from <= newest) {
+            return None;
+        }
+        slot.flags = (u32::from(flags) & PERSISTENT_FLAGS) as u16;
+        slot.flags_from = txnid;
+        Some(Self::comparators(slot, i, flags))
     }
 
     /// [`DbiRegistry::close`], if slot `i` still has the sequence number
@@ -1021,6 +1068,7 @@ impl TxnCore<'_> {
         let slot = DbiSlot {
             name: Some(name.into()),
             flags: (u32::from(db.flags) & PERSISTENT_FLAGS) as u16,
+            flags_from: self.snapshot_id(),
             valid: true,
             created_by: 0,
             custom_cmp: None,
@@ -1034,7 +1082,7 @@ impl TxnCore<'_> {
         let mut dbs = self.dbs.borrow_mut();
         dbs[i] = TxnDb {
             db,
-            state: DB_VALID | DB_USRVALID,
+            state: DB_VALID | DB_USRVALID | DB_OPENED,
             seq,
             gen: dbs[i].next_gen(&db),
             key_cmp,
@@ -1042,6 +1090,14 @@ impl TxnCore<'_> {
             name_id: name_id(name),
         };
         Ok(Dbi(i as u32))
+    }
+
+    /// The txnid of the snapshot that this transaction began from.
+    ///
+    /// In a damaged file that can be the highest number there is. The id of a
+    /// writer has then wrapped to 0.
+    pub(crate) fn snapshot_id(&self) -> u64 {
+        self.txnid.wrapping_sub(u64::from(self.is_writer()))
     }
 
     /// The [`name_id`] of the database that this transaction has changed
@@ -1169,6 +1225,7 @@ impl TxnCore<'_> {
         let slot = DbiSlot {
             name: Some(name.into()),
             flags: (u32::from(e.db.flags) & PERSISTENT_FLAGS) as u16,
+            flags_from: self.snapshot_id(),
             valid: e.state & (DB_NEW | DB_NEW_ABOVE) == 0,
             created_by: self.txnid,
             custom_cmp: None,
@@ -1179,6 +1236,7 @@ impl TxnCore<'_> {
         }
         slots.set(i, slot);
         e.seq = self.env.dbis.bump_seq(i);
+        e.state |= DB_OPENED;
         Some(Dbi(i as u32))
     }
 
@@ -1259,9 +1317,11 @@ impl TxnCore<'_> {
     /// committed just now, the handle is opened for everyone here
     /// ([`DbiRegistry::publish_committed`]).
     ///
-    /// The record can have other flags than the handle, if another process
-    /// created the database again. As in C, the handle is returned and its
-    /// uses fail with `MDB_INCOMPATIBLE`.
+    /// The record can have other flags than the handle, if the database was
+    /// created again. The handle then gets the flags of the newer snapshot
+    /// ([`DbiRegistry::renew_flags`]). In a transaction with an older snapshot
+    /// the handle is returned as in C, and its uses fail with
+    /// `MDB_INCOMPATIBLE`.
     pub(crate) fn look_up_registered(
         &self,
         i: usize,
@@ -1278,8 +1338,17 @@ impl TxnCore<'_> {
         if !published && !self.env.dbis.publish_committed(i, view.seq, self.txnid) {
             return Err(MdbError::BadDbi.into());
         }
+        let mut same = u32::from(view.db.flags) & PERSISTENT_FLAGS == u32::from(db.flags);
+        if !same {
+            let (own, newest) = (self.snapshot_id(), self.env.published_txnid());
+            let registry = &self.env.dbis;
+            if let Some(order) = registry.renew_flags(i, view.seq, db.flags, own, newest) {
+                (view.key_cmp, view.dup_cmp) = order;
+                same = true;
+            }
+        }
         let mut dbs = self.dbs.borrow_mut();
-        if u32::from(view.db.flags) & PERSISTENT_FLAGS == u32::from(db.flags) {
+        if same {
             view.db = db;
             view.state &= !DB_STALE;
             view.gen = dbs[i].next_gen(&db);

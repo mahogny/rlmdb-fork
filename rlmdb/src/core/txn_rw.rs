@@ -58,7 +58,7 @@ use crate::core::cursor::C_SUB;
 use crate::core::cursor_put::{PutData, MDB_NOSPILL};
 use crate::core::dbi::{
     db_name_key, name_id, Adopted, Dbi, DbiRegistry, DbiSlot, NamedDb, SlotChoice, TxnDb, DB_DIRTY,
-    DB_NEW, DB_STALE, DB_USRVALID, DB_VALID,
+    DB_NEW, DB_OPENED, DB_STALE, DB_USRVALID, DB_VALID,
 };
 use crate::core::dirty::{DirtyPages, PagePool, PageSlot};
 use crate::core::env::{Environment, WriterState};
@@ -522,7 +522,7 @@ impl<'env> RwTxn<'env> {
             .skip(CORE_DBS as usize)
         {
             if e.state & DB_NEW != 0 {
-                registry.finish_new(i, e.seq, keep, e.db.flags);
+                registry.finish_new(i, e.seq, keep, e.db.flags, self.core.txnid);
             }
         }
         if leaked_child {
@@ -587,8 +587,8 @@ impl<'env> RwTxn<'env> {
         }
     }
 
-    /// Closes the handles that name a database which does not exist after
-    /// an abort.
+    /// Closes the handles that this transaction opened for a database which
+    /// does not exist after the abort.
     ///
     /// It runs after the abort, when the pages of this transaction are
     /// already dropped. Reads then see the state that the transaction
@@ -619,12 +619,13 @@ impl<'env> RwTxn<'env> {
     /// the changes of the parent to it and leak its pages, where C writes
     /// them.
     ///
-    /// Every other handle is still looked up, also one registered before
-    /// the child began. Its database may have been deleted by another
-    /// process. Row 19 says what remains of the difference to C.
-    ///
     /// # What is left open
     ///
+    /// * A handle that was open before this transaction used it. Another
+    ///   process may have deleted its database. But a reader with an older
+    ///   snapshot may still use the handle. And once it is closed, its number
+    ///   can go to another database, while the program still holds it for
+    ///   this one. C leaves it open too.
     /// * The handle of a database that this transaction created (`DB_NEW`),
     ///   if it is open for every transaction. A reader opened it from an
     ///   older snapshot, and may be using it.
@@ -632,7 +633,7 @@ impl<'env> RwTxn<'env> {
     ///   comparison function of the main DB, which may be what panicked. A
     ///   second panic would abort the process.
     ///
-    /// Such a handle does no harm. An open looks its database up
+    /// A handle that is left open does no harm. An open looks its database up
     /// ([`TxnCore::look_up_registered`]).
     pub(crate) fn close_vanished_handles(&mut self, main: Db, parent: Option<&[TxnDb]>) {
         if std::thread::panicking() {
@@ -648,7 +649,7 @@ impl<'env> RwTxn<'env> {
             .skip(CORE_DBS as usize)
             .filter(|(i, e)| {
                 e.state & DB_VALID != 0
-                    && e.state & DB_NEW == 0
+                    && e.state & (DB_NEW | DB_OPENED) == DB_OPENED
                     && e.seq == registry.seq_of(*i)
                     && !parent
                         .and_then(|p| p.get(*i))
@@ -892,6 +893,7 @@ impl<'env> RwTxn<'env> {
         let entry = DbiSlot {
             name: Some(name.into()),
             flags: (u32::from(db.flags) & PERSISTENT_FLAGS) as u16,
+            flags_from: self.core.snapshot_id(),
             valid: state & DB_NEW == 0,
             created_by: self.core.txnid,
             custom_cmp: None,
@@ -905,7 +907,7 @@ impl<'env> RwTxn<'env> {
         let view = &mut self.core.dbs.get_mut()[i];
         *view = TxnDb {
             db,
-            state,
+            state: state | DB_OPENED,
             seq,
             gen: view.next_gen(&db),
             key_cmp,
@@ -1020,7 +1022,8 @@ impl<'env> RwTxn<'env> {
     ///
     /// The handle is closed in the environment at once, for every
     /// transaction, whether or not this one commits, as in C. Later use of
-    /// it fails with `MdbError::BadDbi`.
+    /// it fails with `EINVAL` in this transaction and with
+    /// `MdbError::BadDbi` in others.
     ///
     /// The main DB cannot be deleted. For [`Dbi::MAIN`] this is
     /// [`RwTxn::clear_db`]. The free DB or an unknown handle is `EINVAL`.
@@ -1103,9 +1106,11 @@ impl<'env> RwTxn<'env> {
     ///
     /// # Size limits
     ///
-    /// The limits are C's. A key has 1 to 511 bytes. The data of a
-    /// `DUP_SORT` database has 1 to 511 bytes, and all items have the same
-    /// size for `DUP_FIXED`. Anything else is `MdbError::BadValSize`.
+    /// The limits are C's. A key has at least 1 byte and at most
+    /// [`Environment::max_key_size`]. That is 511 bytes in a 0.9 file. In a 1.0
+    /// file it depends on the page size. The same holds for the data of a
+    /// `DUP_SORT` database. All items have the same size for `DUP_FIXED`.
+    /// Anything else is `MdbError::BadValSize`.
     pub fn put(&mut self, db: Dbi, key: &[u8], data: &[u8], flags: WriteFlags) -> Result<()> {
         if flags.bits() & MDB_RESERVE != 0 {
             return Err(Error::einval());

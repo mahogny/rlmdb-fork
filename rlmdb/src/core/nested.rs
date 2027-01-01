@@ -68,7 +68,7 @@ use std::sync::Arc;
 
 use crate::consts::*;
 use crate::core::dbi::{
-    name_id, DbiRegistry, TxnDb, DB_DIRTY, DB_NEW, DB_NEW_ABOVE, DB_STALE, DB_VALID,
+    name_id, DbiRegistry, TxnDb, DB_DIRTY, DB_NEW, DB_NEW_ABOVE, DB_OPENED, DB_STALE, DB_VALID,
 };
 use crate::core::dirty::{DirtyPages, Layer, SpillSet};
 use crate::core::txn::TxnCore;
@@ -173,8 +173,7 @@ impl<'env> RwTxn<'env> {
     /// nested transactions there. `lmdb.h` says "Incompatible with nested
     /// transactions". 0.9's `mdb_txn_begin` returns `MDB_BAD_TXN`, and
     /// 1.0's returns `EINVAL`. So a program that uses the flag behaves as
-    /// it would with C, although this implementation does not use a
-    /// writable map. The refusal changes nothing, and this transaction
+    /// it would with C. The refusal changes nothing, and this transaction
     /// stays usable.
     ///
     /// # A leaked child
@@ -196,7 +195,8 @@ impl<'env> RwTxn<'env> {
         let depth = self.w.cursors.depth() + 1;
 
         // Copy parent's mt_dbflags, but clear DB_NEW. DB_NEW_ABOVE says that
-        // it was set.
+        // it was set. The handles that the parent opened are not the child's
+        // to close.
         let dbs: Vec<TxnDb> = self
             .core
             .dbs
@@ -204,8 +204,9 @@ impl<'env> RwTxn<'env> {
             .iter()
             .map(|e| {
                 let mut child = *e;
+                child.state &= !(DB_NEW | DB_OPENED);
                 if e.state & DB_NEW != 0 {
-                    child.state = e.state & !DB_NEW | DB_NEW_ABOVE;
+                    child.state |= DB_NEW_ABOVE;
                 }
                 child
             })
@@ -342,7 +343,7 @@ impl<'env> RwTxn<'env> {
                 let keep_new = if i < CORE_DBS as usize || !same {
                     0
                 } else {
-                    pe.state & (DB_NEW | DB_NEW_ABOVE)
+                    pe.state & (DB_NEW | DB_NEW_ABOVE | DB_OPENED)
                 };
                 *pe = *ce;
                 // The bit of the child is about this transaction.
@@ -385,7 +386,7 @@ impl<'env> RwTxn<'env> {
             let child_dbs = self.core.dbs.get_mut();
             for (i, e) in child_dbs.iter().enumerate().skip(CORE_DBS as usize) {
                 if e.state & DB_NEW != 0 {
-                    registry.finish_new(i, e.seq, false, e.db.flags);
+                    registry.finish_new(i, e.seq, false, e.db.flags, self.core.txnid);
                 }
             }
             let child_dbs = self.core.dbs.borrow();

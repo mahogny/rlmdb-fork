@@ -136,7 +136,7 @@ use crate::cmp::CmpFn;
 use crate::consts::*;
 use crate::core::dbi::{Dbi, DbiRegistry};
 use crate::core::freelist::next_txnid_key;
-use crate::core::reader::{LockRegion, ReaderInfo, ReaderTable};
+use crate::core::reader::{DataFile, LockRegion, ReaderInfo, ReaderTable};
 use crate::core::registry::{LocalShared, Registration, NO_OWNER};
 use crate::core::rollback::holds_snapshot;
 use crate::core::spread::{MapCell, MapGuard, MapShare};
@@ -566,7 +566,10 @@ impl Drop for Environment {
     /// (`LocalShared::abandon_writer`). Leaked read transactions are given up
     /// too. With a lock file, the close of the lock file does that.
     fn drop(&mut self) {
-        if self.lock_region().is_some_and(LockRegion::abandon_writer) {
+        if self
+            .lock_region()
+            .is_some_and(|lock| lock.abandon_writer(|| self.published_meta().map(|m| m.txnid)))
+        {
             self.registration.leak();
         }
         if let Some(local) = self.local_shared() {
@@ -604,8 +607,34 @@ impl Environment {
         EnvironmentBuilder::new()
     }
 
-    /// `mdb_env_open` (see the module documentation for the sequence).
+    /// `mdb_env_open`.
+    ///
+    /// Another process may be creating the environment. The data file is then
+    /// empty at first, and this open takes the default format for it. If the
+    /// file turns out to have the other format, the open starts again and finds
+    /// that format. A default never causes `MDB_VERSION_MISMATCH`
+    /// (DUAL_FORMAT.md §4.2).
     fn open(opts: &EnvironmentBuilder, path: &Path, mode: u32) -> Result<Environment> {
+        let mut assumed = false;
+        match Self::open_once(opts, path, mode, &mut assumed) {
+            // Without a lock file, the meta page of the other format is found
+            // later, and is `MDB_INVALID`.
+            Err(Error::Mdb(MdbError::VersionMismatch | MdbError::Invalid)) if assumed => {
+                Self::open_once(opts, path, mode, &mut assumed)
+            }
+            rc => rc,
+        }
+    }
+
+    /// One try of [`Environment::open`] (see the module documentation for the
+    /// sequence). Sets `assumed` to whether the format is a default, because
+    /// the data file has none yet and the caller asked for none.
+    fn open_once(
+        opts: &EnvironmentBuilder,
+        path: &Path,
+        mode: u32,
+        assumed: &mut bool,
+    ) -> Result<Environment> {
         let mut flags = opts.flags.bits();
         if flags & !(CHANGEABLE | CHANGELESS) != 0
             || opts.max_readers < 1
@@ -671,6 +700,9 @@ impl Environment {
             Some(file) => sniff_file(file)?,
             None => None,
         };
+        *assumed = found.is_none() && opts.format.is_none();
+        #[cfg(test)]
+        tests::after_sniff();
         let layout = choose_format(found, opts.format, || opts.defaults(&vars))?.layout();
         let new_page_size = match opts.page_size {
             None => None,
@@ -681,6 +713,28 @@ impl Environment {
         // The version of the lock file follows the data format. It is
         // version 1 for 0.9 and version 2 for 1.0.
         let lock_layout = layout.lock();
+        // Looks again at a format that is only assumed, once the lock file is
+        // locked. Another process may have created the data file since.
+        let check_format = {
+            let assumed = *assumed;
+            let data_path = &data_path;
+            move || {
+                if !assumed {
+                    return Ok(());
+                }
+                let Some(file) = open_existing(data_path, mode)? else {
+                    return Ok(());
+                };
+                let found = sniff_file(&file);
+                crate::core::registry::dispose(file);
+                match found? {
+                    Some(format) if format != layout.format => {
+                        Err(MdbError::VersionMismatch.into())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        };
         let mut lock = None;
         if !read_only && !no_lock {
             lock = LockRegion::open(
@@ -689,7 +743,10 @@ impl Environment {
                 opts.max_readers,
                 false,
                 lock_layout,
-                &|| newest_txnid(existing.as_ref(), &data_path, mode, layout),
+                &DataFile {
+                    newest_txnid: &|| newest_txnid(existing.as_ref(), &data_path, mode, layout),
+                    check: &check_format,
+                },
                 &mut registration,
             )?;
             // A writer on the previous snapshot must be the only user.
@@ -726,7 +783,10 @@ impl Environment {
                 opts.max_readers,
                 true,
                 lock_layout,
-                &|| newest_txnid(Some(&data_file), &data_path, mode, layout),
+                &DataFile {
+                    newest_txnid: &|| newest_txnid(Some(&data_file), &data_path, mode, layout),
+                    check: &check_format,
+                },
                 &mut registration,
             )?;
         }
@@ -852,6 +912,7 @@ impl Environment {
                 ReaderTable::Local(local)
             }
         };
+        registration.release_path();
         let env = Environment {
             map: MapCell::new(map),
             meta_file,
@@ -2034,6 +2095,74 @@ impl Drop for WriterMutex<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Runs once in the next open of this thread, between its look at the
+        /// format of the data file and its use of the lock file.
+        static AFTER_SNIFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_sniff() {
+        let hook = AFTER_SNIFF.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Another process creates the environment in the other format while this
+    /// one opens it with its default. The open adopts the format of the file,
+    /// and leaves the lock file to it.
+    #[test]
+    fn a_default_format_gives_way_to_a_file_created_meanwhile() {
+        for no_lock in [false, true] {
+            let made = tempfile::tempdir().unwrap();
+            let mut b = Environment::builder();
+            drop(b.format(Format::V10).open(made.path()).unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let (from, to) = (made.path().to_owned(), dir.path().to_owned());
+            AFTER_SNIFF.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    for file in ["data.mdb", "lock.mdb"] {
+                        std::fs::copy(from.join(file), to.join(file)).unwrap();
+                    }
+                }));
+            });
+            let mut b = Environment::builder();
+            if no_lock {
+                b.flags(EnvironmentFlags::NO_LOCK);
+            }
+            let env = b.open(dir.path()).unwrap();
+            assert_eq!(env.format(), Format::V10, "no lock file: {no_lock}");
+        }
+    }
+
+    /// A thread leaks a write transaction and ends. The close of the
+    /// environment then finds a mutex whose owner died. It publishes the newest
+    /// txnid, because the owner can have been another process that died in a
+    /// commit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_close_after_the_writer_died_publishes_the_last_txnid() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Environment::builder().open(dir.path()).unwrap();
+        for _ in 0..2 {
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.put(crate::Dbi::MAIN, b"k", b"v", crate::WriteFlags::empty())
+                .unwrap();
+            txn.commit().unwrap();
+        }
+        std::thread::scope(|s| {
+            s.spawn(|| std::mem::forget(env.begin_rw_txn().unwrap()));
+        });
+        // What the process that died had not got to.
+        env.lock_region().unwrap().set_txnid(1);
+        let at = env.layout().lock().txnid;
+        drop(env);
+        let lock = std::fs::read(dir.path().join("lock.mdb")).unwrap();
+        let txnid = u64::from_ne_bytes(lock[at..at + 8].try_into().unwrap());
+        assert_eq!(txnid, 2);
+    }
 
     /// An open that fails after it set up the lock file leaves the txnid of
     /// the newest snapshot there. A process that waits for the lock would

@@ -137,20 +137,28 @@ fn errors_and_usage() {
     for argv in cases {
         assert_same("mdb_dump", &argv, b"", dir.path());
     }
-    // -V after -f writes the version into the file.
-    for imp in [Impl::C, Impl::Rust] {
-        let r = run(
-            imp,
-            "mdb_dump",
-            &args(&[b"-f".as_slice(), &out, b"-V"]),
-            b"",
-            dir.path(),
-        );
-        assert_eq!((r.code, r.stdout.len()), (0, 0));
-        assert_eq!(
-            fs::read(dir.path().join("out.txt")).unwrap(),
-            version_line(imp)
-        );
+}
+
+/// The file of `-f` is written only when the environment is open, as in C 1.0.
+/// A mistyped path does not empty an old dump. C 0.9 empties the file first.
+#[test]
+fn a_dump_that_cannot_start_keeps_the_output_file() {
+    let dir = tempdir();
+    let env = p(&env_copy("named", dir.path()));
+    let out = dir.path().join("out.txt");
+    let f = p(&out);
+    let f: &[u8] = &f;
+    let cases: Vec<(Vec<Vec<u8>>, i32)> = vec![
+        (args(&[b"-f".as_slice(), f, b"/nonexistent/env"]), 1),
+        (args(&[b"-f".as_slice(), f]), 1),
+        (args(&[b"-f".as_slice(), f, b"-z", &env]), 1),
+        (args(&[b"-f".as_slice(), f, b"-V"]), 0),
+    ];
+    for (argv, code) in cases {
+        fs::write(&out, "an old dump").unwrap();
+        let r = run(Impl::Rust, "mdb_dump", &argv, b"", dir.path());
+        assert_eq!(r.code, code, "{}", r.stderr_str());
+        assert_eq!(fs::read(&out).unwrap(), b"an old dump");
     }
 }
 

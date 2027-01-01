@@ -22,7 +22,7 @@ use crate::consts::*;
 use crate::core::cursor::{
     corrupted, cursor_first, cursor_get_current, cursor_last, cursor_next, cursor_next_any,
     cursor_prev, cursor_prev_any, cursor_set, new_xcursor, next_in_page, node_read, not_found,
-    prev_in_page, Cursor, Kv, C_DEL, C_EOF, C_INITIALIZED,
+    prev_in_page, Cursor, Kv, C_DEL, C_EOF, C_INITIALIZED, C_PAST_DUPS,
 };
 use crate::core::dbi::{Dbi, TxnDb, DB_VALID};
 use crate::core::txn::TxnCore;
@@ -252,8 +252,22 @@ impl<'txn> RoCursor<'txn> {
         data: Option<&[u8]>,
         op: CursorOp,
     ) -> Result<Option<Entry<'txn>>> {
+        if !matches!(
+            op,
+            CursorOp::Next | CursorOp::NextDup | CursorOp::NextNoDup | CursorOp::GetCurrent
+        ) {
+            self.mc.flags &= !C_PAST_DUPS;
+        }
+        let deleted = self.mc.flags & C_DEL;
         let rc = self.get_inner(key, data, op);
-        self.finish(rc)
+        let rc = self.finish(rc);
+        if matches!(op, CursorOp::NextDup | CursorOp::PrevDup) && matches!(rc, Ok(None)) {
+            // The item under the cursor was deleted, and its duplicates with
+            // it. The cursor did not move, so it still is before the next
+            // item. C forgets that here (KNOWN_C_BUGS.md row 29).
+            self.mc.flags |= deleted;
+        }
+        rc
     }
 
     /// The tail of [`RoCursor::get`]: clear `C_DEL`, turn `MDB_NOTFOUND`
