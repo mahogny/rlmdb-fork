@@ -242,6 +242,10 @@ impl<'env> RwTxn<'env> {
         let env = self.core.env;
         let file = env.data_file();
         let dirty = &self.core.dirty;
+        let end = runs
+            .iter()
+            .map(|&(pgno, _, size)| pgno * ps as u64 + size as u64);
+        let _length = env.lock_length_to(end.max().unwrap_or(0))?;
         let mut batch: [&[u8]; COMMIT_PAGES] = [&[]; COMMIT_PAGES];
         let mut n = 0;
         let mut wpos = 0u64;

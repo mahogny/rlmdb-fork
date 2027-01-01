@@ -553,8 +553,13 @@ impl<'env> RwTxn<'env> {
     /// The cursor is tracked. C uses an untracked one, see
     /// `KNOWN_C_BUGS.md` row 11.
     pub(crate) fn freelist_save(&mut self) -> Result<()> {
-        let split = self.core.env.has_feature(Feature::SplitFreelist);
         let txnid = self.core.txnid;
+        // A split commit replaces both meta pages. That needs the other
+        // meta page to hold the snapshot that this transaction began from,
+        // as it does in every sound file.
+        let other = (txnid & 1) as usize ^ 1;
+        let split = self.core.env.has_feature(Feature::SplitFreelist)
+            && self.core.env.meta_ids(other).map(|(_, t)| t) == Some(txnid.wrapping_sub(1));
         let mut commit_id = txnid;
         let slot = self.open_slot(FREE_DBI as usize, true);
         let rc = self.freelist_save0(CRef::main(slot), split, &mut commit_id);
@@ -712,7 +717,9 @@ impl<'env> RwTxn<'env> {
             head_room = mop_len - total_room;
             if head_room > maxfree_1pg && head_id > 1 {
                 // Overflow multi-page for part of pghead.
-                head_room /= head_id as isize; // amortize page sizes
+                // Amortize page sizes. The division is unsigned, as in C,
+                // because a txnid can be over `i64::MAX`.
+                head_room = (head_room as u64 / head_id) as isize;
                 head_room += maxfree_1pg - head_room % (maxfree_1pg + 1);
             } else if head_room < 0 {
                 // Rare case, not bothering to delete this record.

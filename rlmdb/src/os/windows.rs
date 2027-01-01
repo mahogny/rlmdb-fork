@@ -415,7 +415,7 @@ pub fn lock_byte(file: &File, offset: u64, kind: LockKind, wait: bool) -> io::Re
 
 /// `UnlockFile` of the byte at `offset`: removes one lock of this handle
 /// there. If the handle holds both kinds, the exclusive one goes first.
-fn unlock_byte(file: &File, offset: u64) -> io::Result<()> {
+pub fn unlock_byte(file: &File, offset: u64) -> io::Result<()> {
     // SAFETY: the handle is valid for the lifetime of `file`.
     let ok = unsafe { UnlockFile(handle(file), offset as u32, (offset >> 32) as u32, 1, 0) };
     if ok != 0 {

@@ -113,6 +113,11 @@ impl Environment {
     /// open.
     pub fn copy_to_path(&self, path: impl AsRef<Path>, compact: bool) -> Result<()> {
         let path = path.as_ref();
+        // C appends "/data.mdb", which is then in the root directory. Joined
+        // to an empty path the name would be in the current directory.
+        if path.as_os_str().is_empty() {
+            return Err(Error::errno(libc::ENOENT));
+        }
         let target = if self.raw_flags() & MDB_NOSUBDIR != 0 {
             path.to_path_buf()
         } else {

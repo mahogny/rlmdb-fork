@@ -39,7 +39,7 @@
 
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use crate::cmp::{CmpFn, Comparator};
 use crate::consts::*;
@@ -112,6 +112,9 @@ pub(crate) struct DbiRegistry {
     slots: RwLock<Vec<DbiSlot>>,
     /// `me_dbiseqs`, one per possible slot (`me_maxdbs`).
     seqs: Box<[AtomicU32]>,
+    /// Slots kept for a database, each with the [`name_id`] of its name.
+    /// See [`DbiRegistry::reserve`].
+    reserved: Mutex<Vec<(usize, u64)>>,
 }
 
 impl DbiRegistry {
@@ -125,6 +128,7 @@ impl DbiRegistry {
         DbiRegistry {
             slots: RwLock::new(vec![core.clone(), core]),
             seqs: (0..total).map(|_| AtomicU32::new(0)).collect(),
+            reserved: Mutex::new(Vec::new()),
         }
     }
 
@@ -162,12 +166,65 @@ impl DbiRegistry {
         self.slots.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn reservations(&self) -> std::sync::MutexGuard<'_, Vec<(usize, u64)>> {
+        self.reserved.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Keeps slot `i` for the database with the [`name_id`] `id`.
+    ///
+    /// A nested transaction does this when it drops a database, before the
+    /// handle is closed. If the transaction aborts, the database and the
+    /// handle are back. Another transaction may open the database in the
+    /// meantime, from the last committed snapshot. Without the reservation
+    /// it could get another slot. The database would then be open in two
+    /// slots, each with its own record, and the changes made through one of
+    /// them would be lost.
+    ///
+    /// A slot can be reserved for several databases, if nested transactions
+    /// at different levels dropped them.
+    pub(crate) fn reserve(&self, i: usize, id: u64) {
+        let mut reserved = self.reservations();
+        if !reserved.contains(&(i, id)) {
+            reserved.push((i, id));
+        }
+    }
+
+    /// The slot that is reserved for the database `id`. If there are
+    /// several, it is the oldest one. That is the slot in the view of the
+    /// outermost transaction.
+    fn reserved_slot(&self, id: u64) -> Option<usize> {
+        let reserved = self.reservations();
+        reserved.iter().find(|r| r.1 == id).map(|r| r.0)
+    }
+
+    /// Whether slot `i` is reserved for a database other than `id`.
+    fn is_reserved_for_other(&self, i: usize, id: u64) -> bool {
+        self.reservations().iter().any(|r| r.0 == i && r.1 != id)
+    }
+
+    /// Ends all reservations. For the end of a top-level write transaction,
+    /// and of a nested one directly below it. No drop can be undone then
+    /// that is not undone already.
+    pub(crate) fn end_reservations(&self) {
+        self.reservations().clear();
+    }
+
+    /// Whether slot `i` is open for every transaction ([`DbiSlot::valid`]).
+    pub(crate) fn is_published(&self, i: usize) -> bool {
+        self.read().get(i).is_some_and(|s| s.valid)
+    }
+
     /// `mdb_dbis_update` for one `DB_NEW` slot: publish it with `flags`
     /// (commit) or close it (abort).
     ///
     /// `seq` is the sequence number under which the transaction created the
     /// database. If the slot has another one by now, the handle was closed,
     /// and the slot may belong to another database. It is then left alone.
+    ///
+    /// An abort also leaves a slot that is open for every transaction. The
+    /// database was then dropped and created again by the writer, while a
+    /// reader had opened it from an older snapshot. The handle is the
+    /// reader's.
     pub(crate) fn finish_new(&self, i: usize, seq: u32, keep: bool, flags: u16) {
         if self.seq_of(i) != seq {
             return;
@@ -180,7 +237,7 @@ impl DbiRegistry {
                     slot.valid = true;
                 }
             }
-        } else {
+        } else if !self.is_published(i) {
             self.close(Dbi(i as u32));
         }
     }
@@ -224,9 +281,20 @@ impl DbiRegistry {
     /// Reopens a handle closed by `drop_db` in a nested transaction that
     /// aborted, in its old slot, if that is still free. Returns the slot's
     /// new sequence number.
+    ///
+    /// If another transaction has opened the same database in the slot
+    /// meanwhile, its registration stays. It only gets the comparison
+    /// functions of the old one.
     pub(crate) fn reopen(&self, i: usize, slot: DbiSlot) -> Option<u32> {
         let mut slots = self.write();
-        let dst = slots.get_mut(i).filter(|s| s.name.is_none())?;
+        let dst = slots.get_mut(i)?;
+        if dst.name.is_some() {
+            if dst.name == slot.name {
+                dst.custom_cmp = dst.custom_cmp.or(slot.custom_cmp);
+                dst.custom_dcmp = dst.custom_dcmp.or(slot.custom_dcmp);
+            }
+            return None;
+        }
         *dst = slot;
         Some(self.bump_seq(i))
     }
@@ -270,6 +338,18 @@ impl DbiRegistry {
         };
         (key, dup)
     }
+}
+
+/// What [`TxnCore::choose_slot`] found for a database.
+pub(crate) enum SlotChoice {
+    /// The database is open in this slot.
+    Open(usize),
+    /// It is not open, and gets this slot.
+    Free(usize),
+    /// It is not open, and gets a new slot at the end of the table.
+    Push,
+    /// There is no slot for it (`MDB_DBS_FULL`).
+    Full,
 }
 
 /// A transaction's view of one DBI slot (`mt_dbs[i]`, `mt_dbflags[i]`,
@@ -600,27 +680,24 @@ impl TxnCore<'_> {
         let mut slots = registry.write();
 
         // Is the DB already open?
-        let mut unused = None;
-        for (i, slot) in slots.iter().enumerate().skip(CORE_DBS as usize) {
-            match &slot.name {
-                None if self.slot_holds_changes(i, name) => {}
-                None => {
-                    unused.get_or_insert(i);
-                }
-                Some(n) if &**n == name => {
-                    drop(slots);
-                    self.adopt_registration(i, name)?;
-                    return Ok(Dbi(i as u32));
-                }
-                Some(_) => {}
+        let unused = match self.choose_slot(&slots, name) {
+            SlotChoice::Open(i) => {
+                drop(slots);
+                self.adopt_registration(i, name)?;
+                return Ok(Dbi(i as u32));
             }
-        }
+            SlotChoice::Free(i) => Some(i),
+            SlotChoice::Push => None,
+            SlotChoice::Full => {
+                // The database may still be open in a slot of this
+                // transaction.
+                return self
+                    .reopen_live_view(&mut slots, name)
+                    .ok_or_else(|| MdbError::DbsFull.into());
+            }
+        };
         if let Some(dbi) = self.reopen_live_view(&mut slots, name) {
             return Ok(dbi);
-        }
-        // If no free slot and max hit, fail.
-        if unused.is_none() && slots.len() >= registry.capacity() {
-            return Err(MdbError::DbsFull.into());
         }
         // Cannot mix named databases with some main DB flags.
         let main = self.dbs.borrow()[MAIN_DBI as usize];
@@ -673,25 +750,94 @@ impl TxnCore<'_> {
         Some(e.name_id)
     }
 
-    /// Whether the free DBI slot `i` must not be given to database `name`.
+    /// Finds the slot for a handle of database `name`.
     ///
-    /// That is so if this transaction, or an ancestor of it, has changed
-    /// another database through the slot, and the handle was closed since.
-    /// The changed record is only in the view of the slot, and the commit
-    /// writes it back from there. A new view would replace it. The old
-    /// record in the main DB would then name pages that the transaction
-    /// has freed (`KNOWN_C_BUGS.md` row 89).
-    pub(crate) fn slot_holds_changes(&self, i: usize, name: &[u8]) -> bool {
+    /// C takes the slot that has the name, or else the first without one.
+    /// But a slot without a name can still be needed. The changes of a
+    /// transaction to a database are only in its view of the slot, and the
+    /// commit writes them back from there. So these slots are passed over
+    /// (`KNOWN_C_BUGS.md` row 89):
+    ///
+    /// * A slot in which this transaction has changed another database. The
+    ///   handle was closed since.
+    /// * A slot that is held for another database
+    ///   ([`TxnCore::slot_held_for_other`]). Its drop is not final yet.
+    ///
+    /// A nested transaction may still take a held slot if the table is full
+    /// and has no other. C can create a database in place of a dropped one
+    /// then. If the transaction aborts, it gives the slot back
+    /// ([`TxnCore::put_in_held_slot`]). Any other transaction is refused,
+    /// because nothing would give the slot back in time.
+    ///
+    /// A slot that is held for `name` comes first. So the database does not
+    /// get a second slot. If such a slot is in use, or is held for a second
+    /// database too, a transaction other than the writer is refused for the
+    /// same reason.
+    pub(crate) fn choose_slot(&self, slots: &[DbiSlot], name: &[u8]) -> SlotChoice {
+        let registry = &self.env.dbis;
         let id = name_id(name);
-        self.changes_in_slot(i).is_some_and(|held| held != id)
-            || self
-                .held_slots
-                .iter()
-                .any(|&(s, held)| s == i && held != id)
+        let nested = !self.parents.is_empty();
+        let reserved = registry.reserved_slot(id);
+        let (mut own, mut free, mut held) = (None, None, None);
+        for (i, slot) in slots.iter().enumerate().skip(CORE_DBS as usize) {
+            match &slot.name {
+                Some(n) if &**n == name => return SlotChoice::Open(i),
+                Some(_) => continue,
+                None => {}
+            }
+            if self.changes_in_slot(i).is_some_and(|changed| changed != id) {
+                continue;
+            }
+            let for_other = self.slot_held_for_other(i, id);
+            if reserved == Some(i) && (self.is_writer() || !for_other) {
+                own.get_or_insert(i);
+            } else if for_other {
+                held.get_or_insert(i);
+            } else {
+                free.get_or_insert(i);
+            }
+        }
+        if reserved.is_some() && own.is_none() && !self.is_writer() {
+            return SlotChoice::Full;
+        }
+        if let Some(i) = own.or(free) {
+            return SlotChoice::Free(i);
+        }
+        if slots.len() < registry.capacity() {
+            return SlotChoice::Push;
+        }
+        match held.filter(|_| nested) {
+            Some(i) => SlotChoice::Free(i),
+            None => SlotChoice::Full,
+        }
+    }
+
+    /// Whether DBI slot `i` is kept for a database other than the one with
+    /// the [`name_id`] `id`. Either an ancestor of this transaction has
+    /// changes to that database in its view of the slot, or a nested
+    /// transaction dropped it and can still abort.
+    fn slot_held_for_other(&self, i: usize, id: u64) -> bool {
+        self.held_slots.iter().any(|&(s, h)| s == i && h != id)
+            || self.env.dbis.is_reserved_for_other(i, id)
+    }
+
+    /// For the abort of a nested transaction, whose view of slot `i` is
+    /// `view`: whether the transaction opened a database in a slot that is
+    /// held for another one. The handle must be closed then, so that the
+    /// other database can have the slot back. `lmdb.h` allows that for every
+    /// handle that an aborted transaction opened.
+    pub(crate) fn put_in_held_slot(&self, i: usize, view: &TxnDb) -> bool {
+        view.state & DB_VALID != 0
+            && self.slot_held_for_other(i, view.name_id)
+            && self
+                .env
+                .dbis
+                .name_of(i)
+                .is_some_and(|n| name_id(&n) == view.name_id)
     }
 
     /// Reopens `name` when it is not open in the environment but this
-    /// transaction still has a live view of it. The view is then in a slot
+    /// transaction still has a view of it with changes. The view is then in a slot
     /// whose handle was closed under the transaction, by `drop_db` in a
     /// nested transaction or by `Environment::close_db`.
     ///
@@ -701,6 +847,10 @@ impl TxnCore<'_> {
     /// transaction to the database. C does lose them (KNOWN_C_BUGS.md row
     /// 19).
     ///
+    /// A view without changes does not count. It has nothing to lose, and it
+    /// can be out of date. The database may have been dropped since through
+    /// a handle in another slot.
+    ///
     /// Registers the slot of the view again and returns its handle.
     /// `None` if the transaction has no such view.
     pub(crate) fn reopen_live_view(&self, slots: &mut Vec<DbiSlot>, name: &[u8]) -> Option<Dbi> {
@@ -708,7 +858,7 @@ impl TxnCore<'_> {
         let mut dbs = self.dbs.borrow_mut();
         let i = (CORE_DBS as usize..dbs.len()).find(|&i| {
             let e = &dbs[i];
-            e.state & DB_VALID != 0
+            e.state & (DB_VALID | DB_DIRTY) == DB_VALID | DB_DIRTY
                 && e.name_id == id
                 && slots.get(i).is_none_or(|s| s.name.is_none())
         })?;
@@ -747,7 +897,7 @@ impl TxnCore<'_> {
     /// used, and the function returns `false`.
     ///
     /// The exception is a view of another name that holds changes of this
-    /// transaction ([`TxnCore::slot_holds_changes`]). Another transaction
+    /// transaction ([`TxnCore::changes_in_slot`]). Another transaction
     /// took the slot after the handle was closed. Forgetting the view would
     /// lose the changes, so the result is `MDB_BAD_DBI`. The commit fails
     /// with the same error.
@@ -760,7 +910,14 @@ impl TxnCore<'_> {
         }
         if e.state & DB_VALID != 0 && e.name_id == name_id(name) {
             e.seq = seq;
-            return Ok(true);
+            if e.state & DB_DIRTY != 0 {
+                return Ok(true);
+            }
+            // Without changes there is nothing to carry over, and the
+            // database may have been dropped through another slot since.
+            // So its record is read again.
+            e.state |= DB_STALE;
+            return Ok(false);
         }
         if e.state & (DB_VALID | DB_DIRTY) == DB_VALID | DB_DIRTY {
             return Err(MdbError::BadDbi.into());

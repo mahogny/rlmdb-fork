@@ -780,7 +780,7 @@ impl<'env> RwTxn<'env> {
             let nodemax = self.core.env.node_max();
             if dupsort && self.layout().leaf_size(key.len(), item.size) > nodemax {
                 // Too big for a node, insert in sub-DB.
-                match self.dup_prepare(mc, item, flags, true, true)? {
+                match self.dup_prepare(mc, key, item, flags, true, true)? {
                     DupStep::NewSub {
                         xdata,
                         sub_root,
@@ -809,7 +809,7 @@ impl<'env> RwTxn<'env> {
             }
             let mut go_current = !dupsort;
             if dupsort {
-                match self.dup_prepare(mc, item, flags, false, false)? {
+                match self.dup_prepare(mc, key, item, flags, false, false)? {
                     DupStep::Current
                         if overflows_node(
                             self.layout(),
@@ -1061,6 +1061,7 @@ impl<'env> RwTxn<'env> {
     fn dup_prepare(
         &mut self,
         mc: CRef,
+        key: &[u8],
         item: NodeVal<'_>,
         flags: &mut u32,
         insert_key: bool,
@@ -1070,14 +1071,16 @@ impl<'env> RwTxn<'env> {
         // place. A step that keeps the copy takes it out. Otherwise it is
         // given back.
         let mut olddata = self.take_scratch();
-        let step = self.dup_prepare0(mc, item, flags, insert_key, big_new, &mut olddata);
+        let step = self.dup_prepare0(mc, key, item, flags, insert_key, big_new, &mut olddata);
         self.give_scratch(olddata);
         step
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dup_prepare0(
         &mut self,
         mc: CRef,
+        key: &[u8],
         item: NodeVal<'_>,
         flags: &mut u32,
         insert_key: bool,
@@ -1133,7 +1136,11 @@ impl<'env> RwTxn<'env> {
                     olddata.extend_from_slice(n.inline_data().ok_or_else(corrupted)?);
                     None
                 };
-                (n.flags(), n.key_size(), overflow)
+                // The node is written again with the key of the caller. A
+                // comparison function can call keys of different lengths
+                // equal, so the larger length decides what fits. C takes
+                // the stored one (KNOWN_C_BUGS.md row 93).
+                (n.flags(), n.key_size().max(key.len()), overflow)
             };
             if nflags & F_DUPDATA == 0 {
                 // Was a single item before, must convert now.

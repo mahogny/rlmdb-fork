@@ -68,6 +68,9 @@ pub(crate) const C_EOF: u8 = 0x02;
 pub(crate) const C_SUB: u8 = 0x04;
 /// `C_DEL`: the last operation was a delete (write path).
 pub(crate) const C_DEL: u8 = 0x08;
+/// Not in C. Set by `mdb_cursor_del0` on a cursor that was on the deleted
+/// node, and read only later in the same call.
+pub(crate) const C_MOVED: u8 = 0x10;
 
 /// `MDB_PS_ROOTONLY`: stop at the root page.
 pub(crate) const PS_ROOTONLY: u8 = 2;
@@ -567,6 +570,10 @@ impl<'t, const N: usize> Cursor<'t, N> {
         }
         let data = mp.leaf2_keys(self.leaf2_ksize()).ok_or_else(corrupted)?;
         self.set_ki_top(mp.num_keys().saturating_sub(1));
+        // The mark of an earlier delete is about the old position. C keeps
+        // it, and MDB_NEXT_MULTIPLE then returns this page again
+        // (KNOWN_C_BUGS.md row 29).
+        self.flags &= !C_DEL;
         Ok(data)
     }
 }

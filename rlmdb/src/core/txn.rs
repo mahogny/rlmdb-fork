@@ -195,7 +195,7 @@ pub(crate) struct TxnCore<'env> {
     pub(crate) parents: Vec<Layer>,
     /// For a nested transaction: the DBI slots in which an ancestor has
     /// changes that it has not written back yet, each with the [`name_id`]
-    /// of the changed database. See [`TxnCore::slot_holds_changes`].
+    /// of the changed database. See [`TxnCore::changes_in_slot`].
     ///
     /// [`name_id`]: crate::core::dbi::name_id
     pub(crate) held_slots: Vec<(usize, u64)>,
@@ -242,6 +242,11 @@ impl<'env> TxnCore<'env> {
             read_only: true,
             ..TxnCore::new(env, dbs)
         }
+    }
+
+    /// Whether this is a write transaction, nested or not.
+    pub(crate) fn is_writer(&self) -> bool {
+        !self.read_only
     }
 
     /// The `mt_parent` walk of `mdb_page_get`. At each level the spill

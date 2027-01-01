@@ -299,6 +299,33 @@ pub(crate) struct Slot {
     /// (`RwTxn::cursor_slot`). It closes only its own
     /// (`RwTxn::close_cursor`).
     pub(crate) owner: u32,
+    /// The [`name_id`](crate::core::dbi::name_id) of the database that a
+    /// user opened the cursor on, and the flags of the database. See
+    /// [`Slot::is_on`]. Not set for the cursors that the library opens.
+    pub(crate) db_name: u64,
+    pub(crate) db_flags: u16,
+}
+
+impl Slot {
+    /// Whether `e`, the view of the DBI slot of this cursor, is of the
+    /// database that the cursor was opened on.
+    ///
+    /// A DBI slot gets another database when the first is dropped and
+    /// another one is created or opened. In C the cursor then works on
+    /// that one. It crashes if only one of the two has duplicates. Here the
+    /// cursor also has comparison functions of its own, which would put
+    /// items out of order. So it is refused (`KNOWN_C_BUGS.md` row 96).
+    ///
+    /// A database of the same name and flags is accepted. It is the one
+    /// that was dropped, created again. The main DB has no name and can
+    /// change its flags. There the cursor only has to have a sub-cursor
+    /// exactly if the database has duplicates.
+    pub(crate) fn is_on(&self, e: &TxnDb) -> bool {
+        let same_flags = self.main.dbi < CORE_DBS as usize || e.db.flags == self.db_flags;
+        e.name_id == self.db_name
+            && same_flags
+            && self.x.is_some() == (u32::from(e.db.flags) & MDB_DUPSORT != 0)
+    }
 }
 
 /// Names a cursor in the arena: the main cursor of a slot or its
@@ -412,6 +439,8 @@ impl Arena {
                     live: true,
                     gen: 0,
                     owner: self.depth,
+                    db_name: 0,
+                    db_flags: 0,
                 });
                 self.slots.len() - 1
             }
@@ -449,6 +478,8 @@ impl Arena {
                     live: true,
                     gen: 0,
                     owner,
+                    db_name: 0,
+                    db_flags: 0,
                 });
                 self.slots.len() - 1
             }

@@ -84,7 +84,7 @@ use crate::consts::MDB_MAGIC;
 use crate::core::registry::{LocalShared, Registration};
 use crate::error::{Error, MdbError, Result};
 use crate::format::lockfile::{
-    LockLayout, READER_PID, READER_TID, READER_TID_SIZE, READER_TXNID, TXNINFO_FORMAT,
+    LockLayout, LockObjects, READER_PID, READER_TID, READER_TID_SIZE, READER_TXNID, TXNINFO_FORMAT,
     TXNINFO_MAGIC,
 };
 use crate::os::shared_lock::{LockStatus, SharedLocks, SharedMutex};
@@ -175,8 +175,10 @@ pub(crate) struct LockRegion {
     /// The mapped `MDB_txninfo`. It is declared before `file`, so that it
     /// is unmapped before the descriptor goes away, and our record locks
     /// with it.
-    map: LockMap,
-    file: File,
+    ///
+    /// Both are in an `Arc` only for [`LockRegion::abandon_writer`].
+    map: Arc<LockMap>,
+    file: Arc<File>,
     /// Where the fields are: the lock-file version of the data format.
     layout: &'static LockLayout,
     /// Number of reader slots in the mapping (`me_maxreaders`).
@@ -190,6 +192,8 @@ pub(crate) struct LockRegion {
     /// `me_close_readers`: the highest `mti_numreaders` we have seen. That
     /// is how many slots `Drop` must scan for leftovers of this process.
     close_readers: AtomicU32,
+    /// Whether this handle holds the writer mutex.
+    writer_held: AtomicBool,
 }
 
 impl LockRegion {
@@ -242,6 +246,20 @@ impl LockRegion {
     /// them to downgrade. Locks are only ever created under the exclusive
     /// lock, so every process that attaches uses the same ones.
     ///
+    /// # The last transaction
+    ///
+    /// An exclusive opener writes `newest_txnid()` into `mti_txnid`. That
+    /// must be the txnid of the newest snapshot in the data file, or 0 for
+    /// a new one. The opener writes the value again when it shares the lock
+    /// ([`LockRegion::downgrade`]).
+    ///
+    /// But it may not get that far, because it dies or the open fails. An
+    /// opener that waited for the lock then attaches to the table as it is.
+    /// C leaves 0 there. The process then reads the wrong snapshot, and its
+    /// commits are lost or overwrite newer ones (`KNOWN_C_BUGS.md` row 94).
+    ///
+    /// # Removed locks
+    ///
     /// After [`REMOVED_RETRIES`] tries the open fails with `ENOENT`. That
     /// takes a lock file that names locks which do not exist while other
     /// processes hold it open, which is damage.
@@ -253,11 +271,20 @@ impl LockRegion {
         max_readers: u32,
         read_only: bool,
         layout: &'static LockLayout,
+        newest_txnid: &dyn Fn() -> u64,
         registration: &mut Registration,
     ) -> Result<Option<LockRegion>> {
         let mut retries = 0;
         loop {
-            match Self::open_once(path, mode, max_readers, read_only, layout, registration)? {
+            match Self::open_once(
+                path,
+                mode,
+                max_readers,
+                read_only,
+                layout,
+                newest_txnid,
+                registration,
+            )? {
                 Attempt::Done(region) => return Ok(region),
                 Attempt::LocksRemoved if retries < REMOVED_RETRIES => {
                     retries += 1;
@@ -279,6 +306,7 @@ impl LockRegion {
         max_readers: u32,
         read_only: bool,
         layout: &'static LockLayout,
+        newest_txnid: &dyn Fn() -> u64,
         registration: &mut Registration,
     ) -> Result<Attempt> {
         let file = match os::env_file_options(
@@ -324,11 +352,12 @@ impl LockRegion {
         let map = LockMap::map(&file, len)?;
         let locks = if exclusive {
             // Nobody else is using the table. Initialise it, whatever it
-            // held.
+            // held. The magic may be there from an earlier use, so the
+            // txnid is set first.
+            map.store_u64(layout.txnid, newest_txnid());
             let locks = SharedLocks::create(&map, &file, mode, layout)?;
             map.store_u32(TXNINFO_MAGIC, MDB_MAGIC);
             map.store_u32(TXNINFO_FORMAT, layout.lock_format);
-            map.store_u64(layout.txnid, 0);
             map.store_u32(layout.num_readers, 0);
             locks
         } else {
@@ -353,14 +382,15 @@ impl LockRegion {
 
         Ok(Attempt::Done(Some(LockRegion {
             locks: Some(locks),
-            map,
-            file,
+            map: Arc::new(map),
+            file: Arc::new(file),
             layout,
             max_readers,
             pid: os::getpid(),
             exclusive: Mutex::new(exclusive),
             live_reader: Mutex::new(false),
             close_readers: AtomicU32::new(0),
+            writer_held: AtomicBool::new(false),
         })))
     }
 
@@ -440,7 +470,10 @@ impl LockRegion {
     pub(crate) fn lock_writer(&self, newest_txnid: impl FnOnce() -> Result<u64>) -> Result<()> {
         let m = &self.locks().wmutex;
         match m.lock()? {
-            LockStatus::Acquired => Ok(()),
+            LockStatus::Acquired => {
+                self.writer_held.store(true, Ordering::Relaxed);
+                Ok(())
+            }
             LockStatus::OwnerDied => {
                 let repaired = newest_txnid()
                     .map(|t| self.set_txnid(t))
@@ -450,6 +483,7 @@ impl LockRegion {
                     let _ = m.unlock();
                     return Err(e);
                 }
+                self.writer_held.store(true, Ordering::Relaxed);
                 Ok(())
             }
         }
@@ -458,7 +492,35 @@ impl LockRegion {
     /// Unlocks the writer mutex (`UNLOCK_MUTEX(env->me_wmutex)`). Must be
     /// called on the thread that locked it.
     pub(crate) fn unlock_writer(&self) {
+        self.writer_held.store(false, Ordering::Relaxed);
         let _ = self.locks().wmutex.unlock();
+    }
+
+    /// For the close of the environment: gives up the writer mutex of a
+    /// write transaction that was leaked with `mem::forget`.
+    ///
+    /// The transaction can never run again, because it borrowed the
+    /// environment. Nothing it did is in a snapshot. So the mutex is
+    /// unlocked, as an abort does.
+    ///
+    /// A pthread mutex can only be unlocked by the thread that locked it.
+    /// That thread also has the mutex in its list of robust mutexes. The
+    /// C library and the kernel follow that list, so the memory must stay.
+    /// On another thread the mapping and the descriptor are therefore
+    /// leaked. The descriptor keeps the record locks of this process. This
+    /// returns `true` then. The caller must see to it that this process
+    /// does not open the lock file again.
+    pub(crate) fn abandon_writer(&self) -> bool {
+        if !self.opened_here() || !self.writer_held.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        let unlocked = self.locks().wmutex.unlock().is_ok();
+        if unlocked || self.layout.objects != LockObjects::PthreadMutexes {
+            return false;
+        }
+        std::mem::forget(Arc::clone(&self.map));
+        std::mem::forget(Arc::clone(&self.file));
+        true
     }
 
     // --- header fields ----------------------------------------------------
@@ -765,6 +827,21 @@ impl LockRegion {
     }
 }
 
+impl LockRegion {
+    /// For the close: whether no other process uses the environment. We
+    /// hold byte 0 exclusively then.
+    ///
+    /// Two processes that close at the same time both still have their
+    /// shared lock when they ask for the exclusive one. Both are refused,
+    /// and neither removes the semaphores (`KNOWN_C_BUGS.md` row 95). So
+    /// the shared lock is given up first, and then the lock is asked for
+    /// again. The last process to do that finds no other lock.
+    fn is_last_user(&self) -> bool {
+        let exclusive = || os::lock_byte(&self.file, 0, LockKind::Exclusive, false).is_ok();
+        exclusive() || (os::unlock_byte(&self.file, 0).is_ok() && exclusive())
+    }
+}
+
 impl Drop for LockRegion {
     /// The lock-file part of `mdb_env_close0`:
     ///
@@ -789,8 +866,7 @@ impl Drop for LockRegion {
             }
         }
         if let Some(locks) = self.locks.take() {
-            let last_user = self.layout.objects.removed_by_last_user()
-                && os::lock_byte(&self.file, 0, LockKind::Exclusive, false).is_ok();
+            let last_user = self.layout.objects.removed_by_last_user() && self.is_last_user();
             locks.close(last_user);
         }
         // Windows releases the lock on byte 0 now rather than "not
@@ -995,7 +1071,7 @@ mod tests {
         layout: &'static LockLayout,
         reg: &mut Registration,
     ) -> Result<LockRegion> {
-        Ok(LockRegion::open(path, 0o644, 4, false, layout, reg)?.unwrap())
+        Ok(LockRegion::open(path, 0o644, 4, false, layout, &|| 0, reg)?.unwrap())
     }
 
     fn registration(lock_path: &Path) -> Registration {

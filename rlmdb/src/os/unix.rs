@@ -113,6 +113,19 @@ pub fn lock_byte(file: &File, offset: u64, kind: LockKind, wait: bool) -> io::Re
     }
 }
 
+/// Removes the lock of this process on the byte at `offset` (`F_UNLCK`).
+/// It is no error if there is none.
+pub fn unlock_byte(file: &File, offset: u64) -> io::Result<()> {
+    let fl = flock_for(libc::F_UNLCK as libc::c_short, offset);
+    // SAFETY: the fd is valid for the lifetime of `file`. `fl` is a valid
+    // flock struct that fcntl only reads for F_SETLK.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &fl) } == 0 {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
+
 /// Probes whether another process holds a lock on the byte at `offset`.
 /// It uses `F_GETLK` with an `F_WRLCK` request, as
 /// `mdb_reader_pid(Pidcheck)` does. Returns `Ok(true)` if a conflicting

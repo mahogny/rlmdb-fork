@@ -57,8 +57,8 @@ use crate::consts::*;
 use crate::core::cursor::C_SUB;
 use crate::core::cursor_put::{PutData, MDB_NOSPILL};
 use crate::core::dbi::{
-    db_name_key, name_id, Dbi, DbiRegistry, DbiSlot, NamedDb, TxnDb, DB_DIRTY, DB_NEW, DB_STALE,
-    DB_USRVALID, DB_VALID,
+    db_name_key, name_id, Dbi, DbiRegistry, DbiSlot, NamedDb, SlotChoice, TxnDb, DB_DIRTY, DB_NEW,
+    DB_STALE, DB_USRVALID, DB_VALID,
 };
 use crate::core::dirty::{DirtyPages, PagePool, PageSlot};
 use crate::core::env::{Environment, WriterState};
@@ -515,6 +515,7 @@ impl<'env> RwTxn<'env> {
         if leaked_child {
             registry.close_unpublished();
         }
+        registry.end_reservations();
         self.w.cursors.clear();
         self.core.dirty.clear();
         self.core.spilled.clear();
@@ -619,7 +620,7 @@ impl<'env> RwTxn<'env> {
             .skip(CORE_DBS as usize)
             .filter(|(i, e)| {
                 e.state & DB_VALID != 0
-                    && e.state & DB_NEW == 0
+                    && (e.state & DB_NEW == 0 || registry.is_published(*i))
                     && e.seq == registry.seq_of(*i)
                     && !parent
                         .and_then(|p| p.get(*i))
@@ -821,31 +822,30 @@ impl<'env> RwTxn<'env> {
         // The registry stays locked until the slot is registered. Nothing
         // below touches the registry, because the main DB is never stale.
         let mut slots = env.dbis.write();
-        let mut unused = None;
-        for (i, slot) in slots.iter().enumerate().skip(CORE_DBS as usize) {
-            match &slot.name {
-                None if self.core.slot_holds_changes(i, name) => {}
-                None => {
-                    unused.get_or_insert(i);
+        let unused = match self.core.choose_slot(&slots, name) {
+            SlotChoice::Open(i) => {
+                drop(slots);
+                if !self.core.adopt_registration(i, name)? && flags & MDB_CREATE != 0 {
+                    // The database was dropped in this transaction while
+                    // the name stayed open elsewhere. Create it again in
+                    // this slot.
+                    self.recreate_db(i, name, flags)?;
                 }
-                Some(n) if &**n == name => {
-                    drop(slots);
-                    if !self.core.adopt_registration(i, name)? && flags & MDB_CREATE != 0 {
-                        // The database was dropped in this transaction
-                        // while the name stayed open elsewhere. Create it
-                        // again in this slot.
-                        self.recreate_db(i, name, flags)?;
-                    }
-                    return Ok(Dbi(i as u32));
-                }
-                Some(_) => {}
+                return Ok(Dbi(i as u32));
             }
-        }
+            SlotChoice::Free(i) => Some(i),
+            SlotChoice::Push => None,
+            SlotChoice::Full => {
+                // The database may still be open in a slot of this
+                // transaction.
+                return self
+                    .core
+                    .reopen_live_view(&mut slots, name)
+                    .ok_or_else(|| MdbError::DbsFull.into());
+            }
+        };
         if let Some(dbi) = self.core.reopen_live_view(&mut slots, name) {
             return Ok(dbi);
-        }
-        if unused.is_none() && slots.len() >= env.dbis.capacity() {
-            return Err(MdbError::DbsFull.into());
         }
         let main = self.core.dbs.borrow()[MAIN_DBI as usize];
         if u32::from(main.db.flags) & (MDB_DUPSORT | MDB_INTEGERKEY) != 0 {
@@ -1194,7 +1194,14 @@ impl<'env> RwTxn<'env> {
         }
         self.core.fresh_dbi(db, DB_VALID)?;
         let slot = self.open_slot(db.0 as usize, true);
-        let gen = self.w.cursors.slot(slot).map_or(0, |s| s.gen);
+        let (db_name, db_flags) = {
+            let e = &self.core.dbs.borrow()[db.0 as usize];
+            (e.name_id, e.db.flags)
+        };
+        let gen = self.w.cursors.slot_mut(slot).map_or(0, |s| {
+            (s.db_name, s.db_flags) = (db_name, db_flags);
+            s.gen
+        });
         Ok(CursorId {
             arena: self.w.cursors.id(),
             slot: slot as u32,
@@ -1269,6 +1276,10 @@ impl<'env> RwTxn<'env> {
             let dbi = self.cur(CRef::main(slot)).dbi;
             let dbs = self.core.dbs.borrow();
             let e = &dbs[dbi];
+            let slot_db = self.w.cursors.slot(slot);
+            if !slot_db.is_some_and(|s| s.is_on(e)) {
+                return Err(MdbError::BadDbi.into());
+            }
             if e.state & DB_STALE != 0 && e.seq != self.core.env.dbis.seq_of(dbi) {
                 return Err(MdbError::BadDbi.into());
             }
@@ -1282,6 +1293,8 @@ impl<'env> RwTxn<'env> {
             CursorOp::GetCurrent | CursorOp::FirstDup | CursorOp::LastDup | CursorOp::GetMultiple
         ) {
             self.check_cursor_db(slot)?;
+        } else {
+            self.check_cursor_kind(slot)?;
         }
         cursor_get_general(&self.core, &mut self.w.cursors, slot, key, data, op)
     }
@@ -1311,6 +1324,7 @@ impl<'env> RwTxn<'env> {
     /// on the record of a named database (see [`RoCursor::is_db`]).
     pub fn cursor_is_db(&self, id: CursorId) -> Result<bool> {
         let slot = self.cursor_slot(id)?;
+        self.check_cursor_kind(slot)?;
         let c = CRef::main(slot);
         let dbi = self.cur(c).dbi;
         let dcmp = self.core.dbs.borrow()[dbi].dup_cmp;
@@ -1364,10 +1378,10 @@ impl<'env> RwTxn<'env> {
         size: usize,
         flags: WriteFlags,
     ) -> Result<usize> {
+        self.w.multiple_stored = 0;
         if flags.bits() & MDB_RESERVE != 0 {
             return Err(Error::einval());
         }
-        self.w.multiple_stored = 0;
         let count = items.len().checked_div(size).unwrap_or(0);
         let slot = self.cursor_slot(id)?;
         self.cursor_put_checked(
@@ -1409,10 +1423,29 @@ impl<'env> RwTxn<'env> {
         if flags & !valid != 0 {
             return Err(Error::einval());
         }
+        self.check_cursor_kind(slot)?;
         if flags & MDB_CURRENT == 0 {
             self.check_cursor_db(slot)?;
         }
         self.put_at(CRef::main(slot), key, data, flags & !MDB_NOSPILL)
+    }
+
+    /// Fails with `MDB_BAD_DBI` if the DBI slot of a cursor holds another
+    /// database than the one the cursor was opened on ([`Slot::is_on`]).
+    /// Every operation on a cursor handle checks this.
+    ///
+    /// [`Slot::is_on`]: crate::core::wcursor::Slot::is_on
+    fn check_cursor_kind(&self, slot: usize) -> Result<()> {
+        let dbs = self.core.dbs.borrow();
+        let on = self.w.cursors.slot(slot).is_some_and(|s| {
+            let dbi = s.main.dbi;
+            dbs.get(dbi).is_some_and(|e| s.is_on(e))
+        });
+        if on {
+            Ok(())
+        } else {
+            Err(MdbError::BadDbi.into())
+        }
     }
 
     /// Fails with `MDB_BAD_DBI` if the handle of the database of a cursor
@@ -1423,6 +1456,7 @@ impl<'env> RwTxn<'env> {
     /// sequence number changed. The other operations fail anyway, because
     /// the cursor is unpositioned.
     fn check_cursor_db(&self, slot: usize) -> Result<()> {
+        self.check_cursor_kind(slot)?;
         let dbi = self.cur(CRef::main(slot)).dbi;
         let e = self.core.dbs.borrow()[dbi];
         if e.state & DB_STALE != 0 && e.seq != self.core.env.dbis.seq_of(dbi) {
@@ -1437,6 +1471,7 @@ impl<'env> RwTxn<'env> {
         if flags.bits() & !MDB_NODUPDATA != 0 {
             return Err(Error::einval());
         }
+        self.check_cursor_kind(slot)?;
         self.del_at(CRef::main(slot), flags.bits())
     }
 
@@ -1444,6 +1479,7 @@ impl<'env> RwTxn<'env> {
     pub fn cursor_count(&mut self, id: CursorId) -> Result<u64> {
         let slot = self.cursor_slot(id)?;
         self.check_usable()?;
+        self.check_cursor_kind(slot)?;
         let c = CRef::main(slot);
         let dbi = self.cur(c).dbi;
         let dcmp = self.core.dbs.borrow()[dbi].dup_cmp;

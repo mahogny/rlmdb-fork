@@ -67,7 +67,7 @@
 use std::sync::Arc;
 
 use crate::consts::*;
-use crate::core::dbi::{name_id, TxnDb, DB_NEW, DB_VALID};
+use crate::core::dbi::{name_id, Dbi, TxnDb, DB_DIRTY, DB_NEW, DB_VALID};
 use crate::core::dirty::{DirtyPages, Layer, SpillSet};
 use crate::core::txn::TxnCore;
 use crate::core::txn_rw::{RwTxn, WriteState, TXN_ERROR, TXN_FINISHED, TXN_HAS_CHILD};
@@ -376,19 +376,33 @@ impl<'env> RwTxn<'env> {
                     registry.finish_new(i, e.seq, false, e.db.flags);
                 }
             }
+            let child_dbs = self.core.dbs.borrow();
+            for (i, e) in child_dbs.iter().enumerate().skip(CORE_DBS as usize) {
+                // A handle that the parent has too was opened before.
+                let inherited = p.dbs[i].state & DB_VALID != 0 && p.dbs[i].name_id == e.name_id;
+                if !inherited && self.core.put_in_held_slot(i, e) {
+                    registry.close(Dbi(i as u32));
+                }
+            }
+            drop(child_dbs);
+            let child_dbs = self.core.dbs.get_mut();
             // Reopen the handles that the child closed with drop_db,
             // because the drop is undone. C would leave the parent unable
             // to commit its changes to that DB (KNOWN_C_BUGS.md row 20).
-            for (i, mut slot, _) in std::mem::take(&mut self.w.dropped) {
+            for (i, slot, _) in std::mem::take(&mut self.w.dropped) {
                 let pe = &mut p.dbs[i];
                 // Only a handle of the database that the parent has a view
                 // of. That is the first drop of that name. Later drops are
                 // of databases that the child created again.
                 let same = slot.name.as_deref().map(name_id) == Some(pe.name_id);
-                if pe.state & DB_VALID == 0 || !same {
+                // `slot` still says whether the handle was published. If it
+                // was not, this or an outer transaction created the
+                // database. An outer one did if the view of the parent is
+                // dirty. Otherwise the database is gone.
+                let known = slot.valid || pe.state & DB_DIRTY != 0;
+                if pe.state & DB_VALID == 0 || !same || !known {
                     continue;
                 }
-                slot.valid = pe.state & DB_NEW == 0;
                 if let Some(seq) = registry.reopen(i, slot) {
                     pe.seq = seq;
                 }
@@ -429,6 +443,9 @@ impl<'env> RwTxn<'env> {
         p.w.pg_oldest = self.w.pg_oldest;
         p.w.pbuf_pad = self.w.pbuf_pad;
         p.w.flags &= !TXN_HAS_CHILD;
+        if depth == 1 {
+            self.core.env.dbis.end_reservations();
+        }
         cursors.set_depth(depth - 1);
         p.w.cursors = cursors;
         *p.dirty = p_dirty;

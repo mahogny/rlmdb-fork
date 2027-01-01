@@ -1195,3 +1195,254 @@ fn current_on_a_node_with_a_truncated_sub_page() {
         assert!(rc.is_err(), "{format:?}, {len} bytes");
     }
 }
+
+/// A cursor was moved by its own delete and has not moved since. Another
+/// delete in the page must leave it on its item. It once went to the first
+/// duplicate of its key, so the next delete through it removed the wrong
+/// item.
+#[test]
+fn an_unrelated_delete_leaves_a_moved_cursor_on_its_duplicate() {
+    let dir = common::tempdir();
+    let env = env(dir.path());
+    let mut txn = env.begin_rw_txn().unwrap();
+    let db = dupsort_txn_db(&mut txn);
+    for (k, v) in [("a", "1"), ("b", "1"), ("m", "5"), ("m", "7")] {
+        txn.put(db, k.as_bytes(), v.as_bytes(), WriteFlags::empty())
+            .unwrap();
+    }
+    let c = txn.open_cursor(db).unwrap();
+    txn.cursor_get(c, Some(b"b"), None, CursorOp::Set)
+        .unwrap()
+        .unwrap();
+    txn.cursor_del(c, WriteFlags::empty()).unwrap();
+    // The cursor is on m/5 now, which gets a smaller duplicate.
+    txn.put(db, b"m", b"3", WriteFlags::empty()).unwrap();
+    assert!(txn.del(db, b"a", None).unwrap());
+    assert_eq!(get(&mut txn, c, CursorOp::GetCurrent), item("m", "5"));
+}
+
+/// After a delete of a duplicate, `MDB_GET_MULTIPLE` and then
+/// `MDB_NEXT_MULTIPLE` return every item once. The first page came twice
+/// (KNOWN_C_BUGS.md row 29).
+#[test]
+fn next_multiple_after_a_delete_does_not_repeat_a_page() {
+    let dir = common::tempdir();
+    let env = env(dir.path());
+    let flags = DatabaseFlags::CREATE | DatabaseFlags::DUP_SORT | DatabaseFlags::DUP_FIXED;
+    let mut txn = env.begin_rw_txn().unwrap();
+    let db = txn.create_db(Some("f"), flags).unwrap();
+    for i in 0..20_000u64 {
+        txn.put(db, b"k", &i.to_be_bytes(), WriteFlags::empty())
+            .unwrap();
+    }
+    let c = txn.open_cursor(db).unwrap();
+    txn.cursor_get(c, None, None, CursorOp::First).unwrap();
+    txn.cursor_del(c, WriteFlags::empty()).unwrap();
+    let mut items = Vec::new();
+    let mut op = CursorOp::GetMultiple;
+    while let Some((_, page)) = txn.cursor_get(c, None, None, op).unwrap() {
+        items.extend(
+            page.chunks(8)
+                .map(|d| u64::from_be_bytes(d.try_into().unwrap())),
+        );
+        op = CursorOp::NextMultiple;
+    }
+    assert!(items.iter().copied().eq(1..20_000), "{}", items.len());
+}
+
+fn first_four(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a[..4].cmp(&b[..4])
+}
+
+/// A comparison function calls a short and a long key equal. A duplicate
+/// that is put with the long key must be stored. It failed with
+/// `MDB_CORRUPTED` where the long key made the node too large (KNOWN_C_BUGS.md
+/// row 93).
+#[test]
+fn a_duplicate_under_an_equal_but_longer_key() {
+    for format in [rlmdb::Format::V09, rlmdb::Format::V10] {
+        for n in 2..60u32 {
+            let dir = common::tempdir();
+            let mut b = Environment::builder();
+            b.format(format)
+                .map_size(16 << 20)
+                .flags(EnvironmentFlags::NO_SYNC);
+            let env = b.open(dir.path()).unwrap();
+            let db = env.create_db(None, DatabaseFlags::DUP_SORT).unwrap();
+            let long = vec![b'k'; env.max_key_size().min(500)];
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.set_compare(db, Some(first_four)).unwrap();
+            for i in 0..n {
+                let key = if i == n - 1 { &long[..] } else { &long[..4] };
+                let mut item = [b'd'; 200];
+                item[..4].copy_from_slice(&i.to_be_bytes());
+                txn.put(db, key, &item, WriteFlags::empty())
+                    .unwrap_or_else(|e| panic!("{format:?}, item {i} of {n}: {e:?}"));
+            }
+            assert_eq!(txn.stat(db).unwrap().entries, n as usize);
+            txn.commit().unwrap();
+        }
+    }
+}
+
+/// Opens an environment of LMDB 1.0 with pages of 256 bytes, so that a free
+/// list is soon longer than a page.
+fn small_pages(dir: &std::path::Path, feature: Option<rlmdb::Feature>) -> Environment {
+    let mut b = Environment::builder();
+    b.format(rlmdb::Format::V10)
+        .page_size(256)
+        .map_size(64 << 20)
+        .flags(EnvironmentFlags::NO_SYNC);
+    if let Some(f) = feature {
+        b.enable(f);
+    }
+    b.open(dir).unwrap()
+}
+
+/// Writes `txnids` into the two meta pages of such an environment.
+fn set_txnids(dir: &std::path::Path, txnids: [u64; 2]) {
+    let path = dir.join("data.mdb");
+    let mut file = std::fs::read(&path).unwrap();
+    for (i, t) in txnids.iter().enumerate() {
+        let at = i * 256 + 24 + 128;
+        file[at..at + 8].copy_from_slice(&t.to_ne_bytes());
+    }
+    std::fs::write(&path, file).unwrap();
+}
+
+/// Commits `rounds` transactions. The first one frees many pages.
+fn write_rounds(env: &Environment, rounds: u32) {
+    for round in 0..rounds {
+        let mut txn = env.begin_rw_txn().unwrap();
+        if round == 0 {
+            for i in (0..3000u32).filter(|i| i % 3 != 0) {
+                txn.del(Dbi::MAIN, &i.to_be_bytes(), None).unwrap();
+            }
+        } else {
+            txn.put(Dbi::MAIN, b"k", &[9; 60], WriteFlags::empty())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+    let txn = env.begin_ro_txn().unwrap();
+    assert_eq!(txn.stat(Dbi::MAIN).unwrap().entries, 1001);
+}
+
+fn fill_small_pages(env: &Environment) {
+    let mut txn = env.begin_rw_txn().unwrap();
+    for i in 0..3000u32 {
+        txn.put(Dbi::MAIN, &i.to_be_bytes(), &[1; 60], WriteFlags::empty())
+            .unwrap();
+    }
+    txn.commit().unwrap();
+}
+
+/// Txnids over `i64::MAX` are valid in C. The free list was then sized with
+/// a signed division, which panicked or did not end.
+#[test]
+fn a_long_free_list_with_a_txnid_above_the_signed_range() {
+    let dir = common::tempdir();
+    fill_small_pages(&small_pages(dir.path(), None));
+    let t = u64::MAX - 41;
+    set_txnids(dir.path(), [t, t + 1]);
+    write_rounds(&small_pages(dir.path(), None), 20);
+}
+
+/// A damaged file has its newest snapshot in the wrong meta page. A commit
+/// with `split-freelist` then saves the free list as one without it does. It
+/// failed an assertion.
+#[test]
+fn split_freelist_with_the_newest_meta_in_the_wrong_page() {
+    let dir = common::tempdir();
+    fill_small_pages(&small_pages(dir.path(), None));
+    set_txnids(dir.path(), [1, 0]);
+    // The snapshot with the data is in page 1. Copy it to page 0.
+    let path = dir.path().join("data.mdb");
+    let mut file = std::fs::read(&path).unwrap();
+    let (page0, page1) = file.split_at_mut(256);
+    page0[24..24 + 128].copy_from_slice(&page1[24..24 + 128]);
+    std::fs::write(&path, &file).unwrap();
+    let feature = Some(rlmdb::Feature::SplitFreelist);
+    write_rounds(&small_pages(dir.path(), feature), 6);
+}
+
+/// The branch page of a database names a leaf that the file cannot have.
+/// The drop does not read the leaves, so it must check the number. It once
+/// committed it as a free page, and later commits failed.
+#[test]
+fn drop_checks_the_page_numbers_of_leaves() {
+    for bad in [0u64, 1, 0x7777_7777_7777] {
+        let dir = common::tempdir();
+        {
+            let env = env(dir.path());
+            let mut txn = env.begin_rw_txn().unwrap();
+            let a = txn.create_db(Some("a"), DatabaseFlags::CREATE).unwrap();
+            for i in 0..400u32 {
+                txn.put(a, &i.to_be_bytes(), &[1; 200], WriteFlags::empty())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let path = dir.path().join("data.mdb");
+        let mut file = std::fs::read(&path).unwrap();
+        let ps = rlmdb_page_size(&file);
+        let u16_at = |f: &[u8], o: usize| usize::from(u16::from_ne_bytes([f[o], f[o + 1]]));
+        // The branch page: flags at 10, lower at 12, node offsets from 16.
+        let page = (2..file.len() / ps)
+            .map(|p| p * ps)
+            .find(|&o| u16_at(&file, o + 10) & 1 != 0)
+            .unwrap();
+        let n = (u16_at(&file, page + 12) - 16) / 2;
+        let node = page + u16_at(&file, page + 16 + 2 * (n - 1));
+        // A branch node has the page number in its first six bytes.
+        for (i, part) in [bad as u16, (bad >> 16) as u16, (bad >> 32) as u16]
+            .iter()
+            .enumerate()
+        {
+            file[node + 2 * i..node + 2 * i + 2].copy_from_slice(&part.to_ne_bytes());
+        }
+        std::fs::write(&path, &file).unwrap();
+        let env = env(dir.path());
+        let mut txn = env.begin_rw_txn().unwrap();
+        let a = txn.open_db(Some("a")).unwrap();
+        assert!(txn.drop_db(a).is_err(), "page {bad}");
+        assert!(txn.commit().is_err(), "page {bad}");
+        for _ in 0..3 {
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.put(Dbi::MAIN, b"x", b"y", WriteFlags::empty()).unwrap();
+            txn.commit().unwrap();
+        }
+    }
+}
+
+/// The page size of a 0.9 file, from `md_pad` of the free DB in its first
+/// meta page.
+fn rlmdb_page_size(file: &[u8]) -> usize {
+    u32::from_ne_bytes(file[16 + 24..16 + 28].try_into().unwrap()) as usize
+}
+
+/// A leaked write transaction does not keep the writer mutex of its
+/// environment. Another environment of the thread stays usable too.
+#[test]
+fn a_leaked_write_transaction_gives_up_the_writer_mutex() {
+    let (dir, other) = (common::tempdir(), common::tempdir());
+    let other = env(other.path());
+    let first = env(dir.path());
+    std::mem::forget(first.begin_rw_txn().unwrap());
+    drop(first);
+    for e in [&other, &env(dir.path()), &other] {
+        let mut txn = e.begin_rw_txn().unwrap();
+        txn.put(Dbi::MAIN, b"k", b"v", WriteFlags::empty()).unwrap();
+        txn.commit().unwrap();
+    }
+}
+
+/// A copy to an empty path fails. It went to the current directory.
+#[test]
+fn copy_to_an_empty_path() {
+    let dir = common::tempdir();
+    let env = env(dir.path());
+    let err = env.copy_to_path("", false).unwrap_err();
+    assert_eq!(err.to_err_code(), 2);
+    assert!(!std::path::Path::new("data.mdb").exists());
+}

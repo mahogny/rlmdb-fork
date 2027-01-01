@@ -882,7 +882,9 @@ sizes are `MDB_BAD_VALSIZE`. In an LMDB 1.0 environment the limit is
 * `mdb_drop(del = 0)` empties a database.
 * `mdb_drop(del = 1)` deletes it and closes its handle at once. The
   handle stays closed also if the transaction aborts later, as in C.
-* Cursors on a dropped database become unpositioned.
+* Cursors on a dropped database become unpositioned. If another database
+  gets its handle in the same transaction, they return `MDB_BAD_DBI`. In C
+  they work on the other database, or crash (`KNOWN_C_BUGS.md` row 96).
 
 ### Database handles and comparison functions
 
@@ -1333,14 +1335,17 @@ With C:
   that transaction commits, and closed if it aborts. That holds for read
   and write transactions. Handles of databases *created* by a write
   transaction follow C: published at commit, closed on abort.
+  When all handles are in use, a nested transaction can open a database in
+  place of one that it dropped. Its abort closes that handle
+  (`KNOWN_C_BUGS.md` row 89).
 * <a id="diff-dbi-closed"></a>**A handle closed while a transaction uses
   it** gives `MDB_BAD_DBI` in that transaction. It does so also when
   another database has got the number of the handle since. In C the
   transaction still reads the old database.
 * <a id="diff-dbi-open-main-flags"></a>**`mdb_dbi_open(txn, NULL,
-  flags)` in a read transaction** ignores `flags` and keeps the
-  comparator. C ORs `flags` into the transaction's copy of the main DB
-  record, and resets a custom comparator of the main DB.
+  flags)`** keeps a custom comparator of the main DB. C resets it. In a
+  read transaction rlmdb also ignores `flags`. C ORs them into the
+  transaction's copy of the main DB record.
 * <a id="diff-set-compare-null"></a>**`mdb_set_compare` and
   `mdb_set_dupsort` with NULL** restore the default order. C stores
   NULL and crashes on the next comparison. A process can have at most 64

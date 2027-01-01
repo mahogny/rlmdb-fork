@@ -23,10 +23,10 @@
 
 use crate::consts::*;
 use crate::core::cursor::{
-    corrupted, cursor_first, cursor_set, CursorOp, C_DEL, C_EOF, C_INITIALIZED, PS_FIRST,
+    corrupted, cursor_first, cursor_set, CursorOp, C_DEL, C_EOF, C_INITIALIZED, C_MOVED, PS_FIRST,
 };
 use crate::core::cursor_put::{NodeVal, MDB_NOSPILL};
-use crate::core::dbi::{DB_DIRTY, DB_STALE};
+use crate::core::dbi::{name_id, DB_DIRTY, DB_STALE};
 use crate::core::page_ops;
 use crate::core::split::node_body;
 use crate::core::txn_rw::{FailOnPanic, RwTxn, TXN_DIRTY, TXN_ERROR};
@@ -227,6 +227,7 @@ impl<'env> RwTxn<'env> {
             let Some(m3) = self.w.cursors.peer(s, dbi, sub) else {
                 continue;
             };
+            self.cur_mut(m3).flags &= !C_MOVED;
             if !self.both_init(s, m3) || m3 == mc || self.cur(m3).snum < snum {
                 continue;
             }
@@ -235,7 +236,7 @@ impl<'env> RwTxn<'env> {
             }
             let w3 = self.cur_mut(m3);
             if w3.ki[top] == ki {
-                w3.flags |= C_DEL;
+                w3.flags |= C_DEL | C_MOVED;
                 if dupsort {
                     // Sub-cursor referred into dataset which is gone.
                     if let Some(x) = self.w.cursors.slot_mut(s).and_then(|sl| sl.x.as_mut()) {
@@ -273,8 +274,9 @@ impl<'env> RwTxn<'env> {
                 continue;
             }
             // Did the delete put m3 on this node (it was on the deleted
-            // one, or past the end of the page)?
-            let mut moved = m3 == mc || self.cur(m3).flags & C_DEL != 0;
+            // one, or past the end of the page)? C_DEL does not tell. It
+            // can be left from an earlier delete.
+            let mut moved = m3 == mc || self.cur(m3).flags & C_MOVED != 0;
             // If m3 points past last node in page, find next sibling.
             if usize::from(self.cur(m3).ki[top]) >= nkeys {
                 match self.read_op(m3, |txn, c, _| c.sibling(txn, true)) {
@@ -561,6 +563,12 @@ impl<'env> RwTxn<'env> {
                     for i in 0..depth.min(CURSOR_STACK - 1) {
                         w3.pg[i] = w3.pg[i + 1];
                         w3.ki[i] = w3.ki[i + 1];
+                    }
+                    // A cursor that has the root has the leaf below it
+                    // too. In a damaged file this page can be in use twice.
+                    // C lets the counts wrap.
+                    if w3.snum < 2 {
+                        return Err(corrupted());
                     }
                     w3.snum -= 1;
                     w3.top -= 1;
@@ -1105,6 +1113,9 @@ impl<'env> RwTxn<'env> {
                 }
                 self.core.dbs.get_mut()[dbi].state = DB_STALE;
                 let seq = self.core.env.dbis.seq_of(dbi);
+                if self.nested.is_some() {
+                    self.core.env.dbis.reserve(dbi, name_id(&name));
+                }
                 if let Some(slot) = self.core.env.dbis.read().get(dbi).cloned() {
                     self.w.dropped.push((dbi, slot, seq));
                 }
@@ -1216,6 +1227,12 @@ impl<'env> RwTxn<'env> {
                         .node(i2)
                         .ok_or_else(corrupted)?
                         .child_pgno();
+                    // The leaves of a tree without overflow pages are not
+                    // read. C frees any number it finds here
+                    // (`KNOWN_C_BUGS.md` row 78).
+                    if !(NUM_METAS as u64..self.core.next_pgno).contains(&pg) {
+                        return Err(corrupted());
+                    }
                     self.w.free_pgs.append(pg);
                 }
                 i = n;

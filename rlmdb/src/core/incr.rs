@@ -765,6 +765,8 @@ fn load(
             metas.pages[pgno as usize] = Some(buf[..ps].to_vec());
             continue;
         }
+        // Held for the whole run, which was checked against the map size.
+        let _length = env.lock_length_to(end)?;
         write_page_bytes(file, map, &buf[..ps], pos)?;
         loaded.pages = true;
         metas.data_since = true;

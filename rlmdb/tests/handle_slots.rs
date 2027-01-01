@@ -1,0 +1,276 @@
+//! Which slot of the handle table a database gets, when a nested
+//! transaction drops databases and other transactions open them
+//! (`KNOWN_C_BUGS.md` rows 20, 89 and 96).
+
+mod common;
+
+use rlmdb::{
+    CursorOp, DatabaseFlags, Dbi, Environment, EnvironmentFlags, Format, MdbError, Result, RwTxn,
+    Transaction, WriteFlags,
+};
+
+const CREATE: DatabaseFlags = DatabaseFlags::CREATE;
+const NONE: WriteFlags = WriteFlags::empty();
+
+fn env(dir: &std::path::Path, format: Format, max_dbs: u32) -> Environment {
+    let mut b = Environment::builder();
+    b.map_size(32 << 20)
+        .max_dbs(max_dbs)
+        .format(format)
+        .flags(EnvironmentFlags::NO_LOCK | EnvironmentFlags::NO_SYNC);
+    b.open(dir).unwrap()
+}
+
+fn fill(txn: &mut RwTxn<'_>, db: Dbi, tag: u8) {
+    for i in 0..300u32 {
+        txn.put(db, &i.to_be_bytes(), &[tag; 200], NONE).unwrap();
+    }
+}
+
+/// The number of items of database `name`, which all hold `tag`.
+fn count(env: &Environment, name: &str, tag: u8) -> usize {
+    let txn = env.begin_ro_txn().unwrap();
+    let db = txn.open_db(Some(name)).unwrap();
+    let mut cursor = txn.cursor(db).unwrap();
+    let mut n = 0;
+    while let Some((_, v)) = cursor.next().unwrap() {
+        assert!(v.iter().all(|&b| b == tag), "{name}: item {n}");
+        n += 1;
+    }
+    n
+}
+
+/// Commits writes to another database, which reuse every free page.
+fn churn(env: &Environment) {
+    for tag in 0..4 {
+        let mut txn = env.begin_rw_txn().unwrap();
+        let db = txn.create_db(Some("churn"), CREATE).unwrap();
+        fill(&mut txn, db, 100 + tag);
+        txn.commit().unwrap();
+    }
+}
+
+fn is<T: std::fmt::Debug>(rc: Result<T>, want: MdbError) {
+    let code = rc.as_ref().err().map(|e| e.to_err_code());
+    assert_eq!(code, Some(want.to_err_code()), "{rc:?}");
+}
+
+/// A nested transaction drops a database that its parent changed. A reader
+/// opens it from the last snapshot, and the nested transaction aborts. The
+/// reader must get the old slot, even if a lower one is free. With two slots
+/// the changes of the parent were lost.
+#[test]
+fn a_reader_opens_a_database_dropped_in_a_child() {
+    for format in [Format::V09, Format::V10] {
+        let dir = common::tempdir();
+        let env = env(dir.path(), format, 8);
+        let mut txn = env.begin_rw_txn().unwrap();
+        let low = txn.create_db(Some("low"), CREATE).unwrap();
+        let a = txn.create_db(Some("a"), CREATE).unwrap();
+        fill(&mut txn, a, 1);
+        txn.commit().unwrap();
+        // This frees a slot below that of "a".
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.drop_db(low).unwrap();
+        txn.commit().unwrap();
+
+        let mut txn = env.begin_rw_txn().unwrap();
+        fill(&mut txn, a, 2);
+        let mut child = txn.begin_nested_txn().unwrap();
+        child.drop_db(a).unwrap();
+        let reader = env.begin_ro_txn().unwrap();
+        assert_eq!(reader.open_db(Some("a")).unwrap(), a);
+        drop(reader);
+        child.abort();
+        assert_eq!(txn.open_db(Some("a")).unwrap(), a);
+        txn.put(a, b"more", &[2; 200], NONE).unwrap();
+        txn.commit().unwrap();
+        churn(&env);
+        assert_eq!(count(&env, "a", 2), 301, "{format:?}");
+    }
+}
+
+/// A view without changes must not come back after the database was dropped
+/// through a handle in another slot.
+#[test]
+fn a_dropped_database_stays_dropped() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let a = txn.create_db(Some("a"), CREATE).unwrap();
+    fill(&mut txn, a, 1);
+    txn.commit().unwrap();
+
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.get(a, b"k").unwrap();
+    env.close_db(a);
+    let mut child = txn.begin_nested_txn().unwrap();
+    child.create_db(Some("b"), CREATE).unwrap();
+    child.open_db(Some("a")).unwrap();
+    child.abort();
+    let again = txn.open_db(Some("a")).unwrap();
+    assert_ne!(again, a);
+    txn.drop_db(again).unwrap();
+    is(txn.open_db(Some("a")), MdbError::NotFound);
+    let new = txn.create_db(Some("a"), CREATE).unwrap();
+    assert_eq!(txn.stat(new).unwrap().entries, 0);
+    txn.put(new, b"k", &[2; 200], NONE).unwrap();
+    txn.commit().unwrap();
+    churn(&env);
+    assert_eq!(count(&env, "a", 2), 1);
+}
+
+/// With every slot in use, a nested transaction can still replace a database
+/// that its parent changed. If it aborts, the parent has its database and
+/// its changes back. The second database exists before in one case, and is
+/// created in the other.
+#[test]
+fn a_child_replaces_a_database_in_a_full_table() {
+    for exists in [false, true] {
+        for commit in [false, true] {
+            let dir = common::tempdir();
+            let env = env(dir.path(), Format::V09, 1);
+            if exists {
+                let mut txn = env.begin_rw_txn().unwrap();
+                let b = txn.create_db(Some("b"), CREATE).unwrap();
+                fill(&mut txn, b, 5);
+                txn.commit().unwrap();
+                env.close_db(b);
+            }
+            let mut txn = env.begin_rw_txn().unwrap();
+            let a = txn.create_db(Some("a"), CREATE).unwrap();
+            fill(&mut txn, a, 1);
+            let mut child = txn.begin_nested_txn().unwrap();
+            child.drop_db(a).unwrap();
+            let b = child.create_db(Some("b"), CREATE).unwrap();
+            fill(&mut child, b, 6);
+            // The slot is not free for others, because the drop is not final.
+            let reader = env.begin_ro_txn().unwrap();
+            if exists {
+                assert_eq!(reader.open_db(Some("b")).unwrap(), b);
+            }
+            drop(reader);
+            if commit {
+                child.commit().unwrap();
+                txn.commit().unwrap();
+                assert_eq!(count(&env, "b", 6), 300);
+            } else {
+                child.abort();
+                txn.put(a, b"more", &[1; 200], NONE).unwrap();
+                txn.commit().unwrap();
+                assert_eq!(count(&env, "a", 1), 301);
+            }
+        }
+    }
+}
+
+/// A reader does not get the slot of a database whose drop can still be
+/// undone. It is told that the table is full.
+#[test]
+fn a_reader_is_refused_a_held_slot() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 1);
+    for (name, tag) in [("a", 1), ("b", 2)] {
+        let mut txn = env.begin_rw_txn().unwrap();
+        let db = txn.create_db(Some(name), CREATE).unwrap();
+        fill(&mut txn, db, tag);
+        txn.commit().unwrap();
+        env.close_db(db);
+    }
+    let mut txn = env.begin_rw_txn().unwrap();
+    let a = txn.open_db(Some("a")).unwrap();
+    fill(&mut txn, a, 3);
+    let mut child = txn.begin_nested_txn().unwrap();
+    child.drop_db(a).unwrap();
+    let reader = env.begin_ro_txn().unwrap();
+    is(reader.open_db(Some("b")), MdbError::DbsFull);
+    child.abort();
+    txn.commit().unwrap();
+    assert_eq!(count(&env, "a", 3), 300);
+    // After the commit of a drop the slot is free.
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.drop_db(a).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(count(&env, "b", 2), 300);
+}
+
+/// A writer drops a database and creates it again, and a reader has opened
+/// it in between. The abort of the writer leaves the reader its handle.
+#[test]
+fn an_abort_leaves_the_handle_of_a_reader() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 4);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let a = txn.create_db(Some("a"), CREATE).unwrap();
+    txn.put(a, b"k", b"v", NONE).unwrap();
+    txn.commit().unwrap();
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.drop_db(a).unwrap();
+    let reader = env.begin_ro_txn().unwrap();
+    let ra = reader.open_db(Some("a")).unwrap();
+    txn.create_db(Some("a"), CREATE).unwrap();
+    txn.abort();
+    assert_eq!(reader.get(ra, b"k").unwrap(), Some(&b"v"[..]));
+}
+
+/// A cursor on a dropped database must not work on the database that gets
+/// its slot. It panicked, or put items out of order.
+#[test]
+fn a_cursor_does_not_follow_its_slot_to_another_database() {
+    let none = DatabaseFlags::empty();
+    let kinds = [
+        (none, none),
+        (none, DatabaseFlags::DUP_SORT),
+        (DatabaseFlags::DUP_SORT, none),
+        (none, DatabaseFlags::REVERSE_KEY),
+    ];
+    for (old, new) in kinds {
+        let dir = common::tempdir();
+        let env = env(dir.path(), Format::V09, 4);
+        let mut txn = env.begin_rw_txn().unwrap();
+        let a = txn.create_db(Some("a"), CREATE | old).unwrap();
+        txn.put(a, b"k", b"v", NONE).unwrap();
+        let c = txn.open_cursor(a).unwrap();
+        txn.drop_db(a).unwrap();
+        let b = txn.create_db(Some("b"), CREATE | new).unwrap();
+        assert_eq!(a, b);
+        for i in 0..50u8 {
+            txn.put(b, &[i], b"v", NONE).unwrap();
+        }
+        for op in [CursorOp::First, CursorOp::Next, CursorOp::GetCurrent] {
+            is(txn.cursor_get(c, None, None, op), MdbError::BadDbi);
+        }
+        for flags in [NONE, WriteFlags::CURRENT] {
+            is(txn.cursor_put(c, b"k", b"w", flags), MdbError::BadDbi);
+        }
+        is(txn.cursor_del(c, NONE), MdbError::BadDbi);
+        is(txn.cursor_count(c), MdbError::BadDbi);
+        is(txn.cursor_is_db(c), MdbError::BadDbi);
+        txn.close_cursor(c);
+        txn.commit().unwrap();
+        assert_eq!(count_any(&env, "b"), 50);
+    }
+}
+
+/// A database that is created again under the same name and with the same
+/// flags keeps the cursors of the old one usable, as in C.
+#[test]
+fn a_cursor_works_on_the_same_database_created_again() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 4);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let a = txn.create_db(Some("a"), CREATE).unwrap();
+    let c = txn.open_cursor(a).unwrap();
+    txn.drop_db(a).unwrap();
+    let b = txn.create_db(Some("a"), CREATE).unwrap();
+    assert_eq!(a, b);
+    txn.cursor_put(c, b"k", b"v", NONE).unwrap();
+    let first = txn.cursor_get(c, None, None, CursorOp::First).unwrap();
+    assert_eq!(first, Some((&b"k"[..], &b"v"[..])));
+}
+
+fn count_any(env: &Environment, name: &str) -> usize {
+    let txn = env.begin_ro_txn().unwrap();
+    let db = txn.open_db(Some(name)).unwrap();
+    txn.stat(db).unwrap().entries
+}

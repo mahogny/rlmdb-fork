@@ -396,6 +396,8 @@ pub(crate) struct Registration {
     data: Vec<FileId>,
     lock: Option<FileId>,
     shared: bool,
+    /// See [`Registration::leak`].
+    leaked: bool,
 }
 
 impl Registration {
@@ -414,6 +416,7 @@ impl Registration {
             data: Vec::new(),
             lock: None,
             shared,
+            leaked: false,
         })
     }
 
@@ -501,6 +504,12 @@ impl Registration {
         }
     }
 
+    /// Keeps every claim until the process ends. An environment cannot be
+    /// opened again under these names then.
+    pub(crate) fn leak(&mut self) {
+        self.leaked = true;
+    }
+
     /// Gives the claim of the lock file back. This is for an open that
     /// closed the lock file to start again. [`LockRegion::open`] does
     /// that after the shared locks were removed under it.
@@ -523,6 +532,9 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        if self.leaked {
+            return;
+        }
         let mut reg = registry();
         let reg = &mut *reg;
         release(&mut reg.paths, &self.path);

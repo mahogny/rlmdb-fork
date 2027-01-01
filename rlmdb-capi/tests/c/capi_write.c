@@ -774,6 +774,18 @@ static void test_cursors(void)
 	CHECK(m[0].mv_data == (void *)&items[2]);
 	OK(mdb_cursor_count(c2, &cnt));
 	CHECK(cnt == 4);
+#ifdef LMDB_RUST
+	/* MDB_RESERVE is refused. It stores nothing, and the count is not that
+	 * of the put before. C copies from a wrong address here.
+	 * Not a CHECK, because both libraries must count the same checks. */
+	m[0] = bv(items, sizeof(items[0]));
+	m[1].mv_size = 2;
+	if (mdb_cursor_put(c2, &k, m, MDB_MULTIPLE | MDB_RESERVE) != EINVAL ||
+	    m[1].mv_size != 0 || m[0].mv_data != (void *)items) {
+		fprintf(stderr, "MDB_MULTIPLE | MDB_RESERVE: wrong result\n");
+		exit(1);
+	}
+#endif
 	/* With MDB_NOOVERWRITE, a key that exists returns its data. */
 	m[0] = bv(items + 4, sizeof(items[0]));
 	m[1].mv_size = 2;

@@ -123,6 +123,12 @@ leave the rest to the section.
 | [90](#row-90) | `mdb_page_alloc` | Reads node 0 of an empty free-DB leaf. | Reclaims nothing. | None |
 | [91](#row-91) | `mdb_txn_commit`, nested | `DB_NEW` outlives a drop in the child. | Clears it. | None |
 | [92](#row-92) | `mdb_env_write_meta` | Built by clang on ARM, `MDB_WRITEMAP` commits are seen before their data. | Uses a barrier. | None |
+| [93](#row-93) | `mdb_cursor_put` | A duplicate under an equal but longer key does not fit its page. | Stores it. | None |
+| [94](#row-94) | `mdb_env_setup_locks` | A failed open leaves txnid 0 behind, and later commits are lost. | Stores the last one. | See details |
+| [95](#row-95) | `mdb_env_close0` | Two processes that close together leave their semaphores behind. | The last one removes them. | None |
+| [96](#row-96) | `mdb_cursor_get` and others | A cursor on a dropped database works on the one that gets its slot. | Returns `MDB_BAD_DBI`. | None |
+| [97](#row-97) | `mdb_dbi_open` | After an abort the main DB keeps the order of flags that were undone. | Uses the order of the file. | See details |
+| [98](#row-98) | `mdb_cursor_put` | `MDB_MULTIPLE` leaves another cursor on a wrong page. | Keeps the cursor right. | None |
 
 ## Details
 
@@ -614,8 +620,8 @@ fails with `MDB_BAD_DBI`.
 
 **What rlmdb does.** An aborting child reopens for the parent the handles
 that it closed with `drop_db`. They get the same slot and the same
-comparators. After the abort of a top-level transaction, the handle stays
-closed, as in C.
+comparators. The slot is kept for them until then ([row 89](#row-89)). After
+the abort of a top-level transaction, the handle stays closed, as in C.
 
 **Interop impact.** None. Handles are per process.
 
@@ -826,8 +832,12 @@ An `MDB_GET_CURRENT` in between clears the mark. `MDB_FIRST_DUP` does not,
 so `MDB_NEXT` after a delete and an `MDB_FIRST_DUP` returns the first item
 again.
 
-**What rlmdb does.** `MDB_FIRST_DUP` and `MDB_LAST_DUP` clear the mark. Only the cursors that the delete moved onto a node
-get the mark. `xcursor_init2` sets the flags of the sub-cursor anew. It
+`MDB_GET_MULTIPLE` does not clear it either. After a delete of a duplicate,
+`MDB_NEXT_MULTIPLE` then returns the page that `MDB_GET_MULTIPLE` returned.
+
+**What rlmdb does.** `MDB_FIRST_DUP`, `MDB_LAST_DUP` and
+`MDB_GET_MULTIPLE` clear the mark. Only the cursors that the delete moved
+onto a node get the mark. `xcursor_init2` sets the flags of the sub-cursor anew. It
 sets `C_DEL` only if the main cursor itself sits before the item after a
 delete. A move that enters a sub-cursor that a failed search reset also
 sets the flags anew ([row 59](#row-59)).
@@ -3642,6 +3652,17 @@ case the commit then writes the changes. In the second case it fails with
 may have taken the slot meanwhile. Opening that database in the changing
 transaction then fails with `MDB_BAD_DBI`.
 
+A nested transaction that drops a database also reserves the slot for it,
+until no transaction can undo the drop:
+
+* Another transaction that opens the dropped database gets this slot. In a
+  second slot the database would have two records, and the changes of one
+  would be lost.
+* Another transaction that opens a different database gets another slot. If
+  there is none, it gets `MDB_DBS_FULL`. C gives it the slot.
+* The nested transaction and its children can use the slot if the table is
+  full. An abort gives it back and closes the handle that was in it.
+
 **Interop impact.** None. Handles are per process, and rlmdb writes the
 file that C writes when the slot is not reused.
 
@@ -3711,6 +3732,117 @@ ARM and commits with both flags. The files are not affected.
 writers showed no old data. `interop/build.rs` builds its C libraries that
 way. The scenario `write_map_writers` is therefore strict for the readers
 that run on rlmdb.
+
+<a id="row-93"></a>
+### Row 93: A duplicate under an equal but longer key does not fit its page
+
+**Where in C.** `mdb.c`, `mdb_cursor_put`, where it decides whether the
+duplicates of a key stay in a sub-page or move to a sub-DB (0.9 line 6983,
+1.0 line 8869). It uses the size of the stored key (`NODEKSZ(leaf)`).
+
+**What C does.** A comparison function can call keys of different lengths
+equal. C then stores the node again with the key of the caller. If that key
+is longer, the node can be larger than the limit that C checked. It does not
+fit the page. The put fails with `MDB_PROBLEM`, or C crashes.
+
+**What rlmdb does.** It uses the larger of the two sizes, so the duplicates
+move to a sub-DB in time.
+
+**Interop impact.** None. Where the stored key is not shorter than the new
+one, both decide the same.
+
+<a id="row-94"></a>
+### Row 94: An opener that fails leaves txnid 0 in the lock file
+
+**Where in C.** `mdb.c`, `mdb_env_setup_locks` (0.9 line 5062, 1.0 line
+6148). The process that gets the exclusive lock sets `mti_txnid = 0`. The
+right value is stored by `mdb_env_share_locks`, at the end of the open.
+
+**What C does.** The open can fail in between, or the process can die. A
+second process that waited for the lock then gets a shared lock and uses
+the table as it is. It takes 0 for the last transaction. Its readers see
+the snapshot of meta page 0, which can be the older one. Its next commit gets
+txnid 1, which is older than the snapshots in the file. That commit is lost,
+and the pages it wrote may belong to the newest snapshot.
+
+**What rlmdb does.** The exclusive opener reads the newest txnid from the
+data file and stores it before anything else in the lock file.
+
+**Interop impact.** A process is exposed if the opener that failed runs C.
+An opener that runs rlmdb leaves a correct table for C too.
+
+<a id="row-95"></a>
+### Row 95: Two processes that close together leave their semaphores behind
+
+**Where in C.** `mdb.c`, `mdb_env_close0` (0.9 lines 5287-5290, 1.0 lines
+6572-6575). This is for systems with named semaphores, such as macOS.
+
+**What C does.** A process that closes asks for the exclusive lock, to see
+whether it is the last one. It still holds its shared lock then. If two
+processes do this at the same time, each is refused because of the other.
+Neither removes the semaphores. They stay until the next open and close of
+the environment, or until a restart if it was deleted. macOS allows a limited
+number of them.
+
+**What rlmdb does.** A process that is refused gives up its shared lock and
+asks once more. The last process to do so gets the lock.
+
+**Interop impact.** None.
+
+<a id="row-96"></a>
+### Row 96: A cursor on a dropped database works on another database
+
+**Where in C.** `mdb.c`, every cursor function. A cursor finds its database
+through the handle slot (`mc_dbi`, `mc_dbx`, `mc_db`). `mdb_drop` only makes
+the cursor unpositioned.
+
+**What C does.** If the program creates or opens another database in the
+same transaction, that one gets the slot. The cursor then reads and writes
+the new database. If only one of the two databases has duplicates, the
+cursor has no sub-cursor where it needs one, and C crashes.
+
+**What rlmdb does.** The operations of the cursor return `MDB_BAD_DBI`. The
+cursor stays usable if the new database has the same name and flags as the
+old one.
+
+**Interop impact.** None.
+
+<a id="row-97"></a>
+### Row 97: The main DB keeps an order that an abort undid
+
+**Where in C.** `mdb.c`, `mdb_dbi_open` with a NULL name (0.9 line 9994, 1.0
+line 12331). It adds the flags to the record of the transaction and sets the
+comparison function of the environment (`mdb_default_cmp`).
+
+**What C does.** A write transaction opens the main DB with
+`MDB_REVERSEKEY` and aborts. The flag is undone, but the comparison function
+stays. Later transactions of the process then put keys into the main DB in
+the reverse order, while the file says that they are in the normal order.
+Other processes do not find them.
+
+**What rlmdb does.** The comparison function of a transaction follows from
+the flags of its snapshot. The abort undoes both.
+
+**Interop impact.** The file of a C process that did this is out of order,
+for C and for rlmdb.
+
+<a id="row-98"></a>
+### Row 98: `MDB_MULTIPLE` leaves another cursor on a wrong page
+
+**Where in C.** `mdb.c`, `mdb_cursor_put`. The variable `sub_root` is set
+when a sub-page becomes a sub-DB (0.9 line 7009, 1.0 line 8896). It is not
+reset for the next item of an `MDB_MULTIPLE` put.
+
+**What C does.** One put of many items converts the sub-page and then splits
+the root of the sub-DB. For every later item, C sets the other cursors on
+the key to `sub_root` again (0.9 line 7192, 1.0 line 9072). That page is a
+leaf by now, and the cursor takes it for the root. Its next move past the
+end of the page fails an assertion and ends the process.
+
+**What rlmdb does.** The other cursors are moved once, when the sub-page
+becomes a sub-DB. Later splits keep them right.
+
+**Interop impact.** None. This is cursor state.
 
 ## LMDB 1.0
 

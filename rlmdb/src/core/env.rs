@@ -535,7 +535,13 @@ impl Drop for Environment {
     /// A child that inherited the handle through `fork()` skips this. It
     /// holds no lock, and its parent still reads the previous snapshot, so
     /// the child must leave `mti_txnid` alone.
+    ///
+    /// The writer mutex of a leaked write transaction is given up in every
+    /// case (`LockRegion::abandon_writer`).
     fn drop(&mut self) {
+        if self.lock_region().is_some_and(LockRegion::abandon_writer) {
+            self.registration.leak();
+        }
         if !self.has_prev_snapshot() {
             return;
         }
@@ -652,6 +658,7 @@ impl Environment {
                 opts.max_readers,
                 false,
                 lock_layout,
+                &|| newest_txnid(existing.as_ref(), &data_path, mode, layout),
                 &mut registration,
             )?;
             // A writer on the previous snapshot must be the only user.
@@ -688,6 +695,7 @@ impl Environment {
                 opts.max_readers,
                 true,
                 lock_layout,
+                &|| newest_txnid(Some(&data_file), &data_path, mode, layout),
                 &mut registration,
             )?;
         }
@@ -1057,6 +1065,21 @@ impl Environment {
         match &self.readers {
             ReaderTable::Shared(_) => None,
             ReaderTable::Local(local) => Some(local),
+        }
+    }
+
+    /// Locks the length of the data file if a write that ends at `end`
+    /// makes the file longer and other `NO_LOCK` handles may share it. The
+    /// write must be made while the result lives.
+    ///
+    /// Another handle that opens the file with `WRITE_MAP` may be extending
+    /// it. It reads the length, then sets the new one. A write in between
+    /// would be cut off. Such an opener never makes the file shorter than it
+    /// was when it took the lock. So a write within the file needs no lock.
+    pub(crate) fn lock_length_to(&self, end: u64) -> Result<Option<MutexGuard<'_, ()>>> {
+        match self.local_shared() {
+            Some(local) if os::file_size(self.data_file())? < end => Ok(Some(local.lock_length())),
+            _ => Ok(None),
         }
     }
 
@@ -1635,6 +1658,25 @@ fn open_existing(data_path: &Path, mode: u32) -> Result<Option<File>> {
     }
 }
 
+/// The txnid of the newest snapshot in the data file, for
+/// [`LockRegion::open`]. It is 0 if there is no file or no readable header.
+/// Such a header fails the open later.
+///
+/// The caller holds the lock file exclusively, so no writer is active.
+/// `existing` is the data file if it is open already. A file that is not may
+/// have been created since the caller looked, so it is opened by its path.
+fn newest_txnid(existing: Option<&File>, path: &Path, mode: u32, layout: &Layout) -> u64 {
+    let newest = |file: &File| read_header(file, layout, Pick::Newest);
+    let header = match existing {
+        Some(file) => newest(file),
+        None => match open_existing(path, mode) {
+            Ok(Some(file)) => newest(&file),
+            _ => Ok(None),
+        },
+    };
+    header.ok().flatten().map_or(0, |(meta, _)| meta.txnid)
+}
+
 /// Returns the format to open with.
 ///
 /// * An existing file has the format `found`. It must be the one
@@ -1898,6 +1940,52 @@ impl Drop for WriterMutex<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An open that fails after it set up the lock file leaves the txnid of
+    /// the newest snapshot there. A process that waits for the lock would
+    /// attach to that table (`KNOWN_C_BUGS.md` row 94).
+    #[test]
+    fn a_failed_open_leaves_the_last_txnid_in_the_lock_file() {
+        for format in [Format::V09, Format::V10] {
+            let dir = tempfile::tempdir().unwrap();
+            let builder = || {
+                let mut b = Environment::builder();
+                b.format(format);
+                b
+            };
+            let env = builder().open(dir.path()).unwrap();
+            for i in 0..3u8 {
+                let mut txn = env.begin_rw_txn().unwrap();
+                txn.put(crate::Dbi::MAIN, b"k", &[i], crate::WriteFlags::empty())
+                    .unwrap();
+                txn.commit().unwrap();
+            }
+            let at = env.layout().lock().txnid;
+            drop(env);
+            // No address space holds this map.
+            assert!(builder().map_size(1 << 62).open(dir.path()).is_err());
+            let lock = std::fs::read(dir.path().join("lock.mdb")).unwrap();
+            assert_eq!(get_u64(&lock, at), Some(3), "{format:?}");
+        }
+    }
+
+    /// A `NO_LOCK` handle locks the length of the file only for a write
+    /// past its end.
+    #[test]
+    fn a_write_past_the_end_locks_the_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |flags| {
+            let mut b = Environment::builder();
+            b.flags(flags).open(dir.path()).unwrap()
+        };
+        let env = open(EnvironmentFlags::NO_LOCK);
+        let len = os::file_size(env.data_file()).unwrap();
+        assert!(env.lock_length_to(len).unwrap().is_none());
+        assert!(env.lock_length_to(len + 1).unwrap().is_some());
+        drop(env);
+        let env = open(EnvironmentFlags::empty());
+        assert!(env.lock_length_to(len + 1).unwrap().is_none());
+    }
 
     fn open_rw(path: &Path) -> File {
         OpenOptions::new()
