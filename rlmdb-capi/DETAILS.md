@@ -1242,8 +1242,8 @@ and returns `EINVAL`. rlmdb does not port C 1.0's bugs with the flag:
 <a id="diff-read-txn-threads"></a>
 #### Read transactions and threads
 
-Read transactions always behave as with `MDB_NOTLS`. A thread may have
-any number of them. C without `MDB_NOTLS` allows one read transaction per
+Read transactions are never tied to a thread, with or without
+`MDB_NOTLS`. A thread may have any number of them. C without `MDB_NOTLS` allows one read transaction per
 thread at a time (`MDB_BAD_RSLOT` otherwise) and ties it to its thread.
 
 A read transaction and its cursors may be used from any thread, one call

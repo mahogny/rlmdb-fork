@@ -914,6 +914,18 @@ impl Environment {
         Ok(meta)
     }
 
+    /// Returns what meta page `i` (0 or 1) holds, without a check. `None` if
+    /// the page is not readable.
+    ///
+    /// A commit puts this back if it fails to write the page. Only the writer
+    /// may call this, because nobody else may change the page meanwhile.
+    pub(crate) fn stored_meta(&self, i: usize) -> Option<Meta> {
+        let mut buf = [0u8; META_SIZE];
+        let off = i * self.page_size + self.layout.meta_offset();
+        let read = self.map.with(|map| map.read_volatile(off, &mut buf));
+        read.then(|| Meta::read(&buf)).flatten()
+    }
+
     /// Returns `mm_last_pg` and `mm_txnid` of meta page `i` (0 or 1), or
     /// `None` if the page is not readable. They are read with volatile
     /// reads and not validated.
@@ -1644,7 +1656,10 @@ impl Environment {
         &self.data_file
     }
 
-    /// The active reader slots (`mdb_reader_list`). The list is empty if
+    /// The reader slots in use (`mdb_reader_list`). That includes the slots
+    /// that a process keeps for its next read transactions, which have no
+    /// transaction id (see
+    /// [`NO_TLS`](EnvironmentFlags::NO_TLS)). The list is empty if
     /// the environment has no lock file (`NO_LOCK`). C prints `(no reader
     /// locks)` then, see [`Environment::in_memory_readers`]. Use
     /// [`format_reader_list`](crate::core::format_reader_list) for C's text.

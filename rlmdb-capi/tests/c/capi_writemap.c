@@ -38,6 +38,11 @@
 #include "rlmdb.h"
 #endif
 
+/* MDB_NOTLS, or 0 if $CAPI_KEEP_SLOTS is set. Without the flag rlmdb keeps
+ * the reader slots of ended transactions. C needs the flag, because it allows
+ * one read transaction per thread without it. */
+static unsigned test_notls = MDB_NOTLS;
+
 static int checks, failures;
 
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
@@ -67,7 +72,7 @@ static int checks, failures;
 
 /* The flags that this program sets. mdb_env_get_flags is traced through
  * it. */
-#define FLAG_MASK (MDB_WRITEMAP | MDB_RDONLY | MDB_NOTLS | MDB_MAPASYNC | MDB_NOSYNC)
+#define FLAG_MASK (MDB_WRITEMAP | MDB_RDONLY | test_notls | MDB_MAPASYNC | MDB_NOSYNC)
 
 static char scratch[1024];
 static int v09;
@@ -106,7 +111,7 @@ static MDB_env *open_env(const char *name, unsigned int flags)
 	env_path(path, sizeof(path), name);
 	OK(mdb_env_set_mapsize(env, 4u << 20));
 	OK(mdb_env_set_maxdbs(env, 4));
-	OK(mdb_env_open(env, path, flags | MDB_NOTLS, 0664));
+	OK(mdb_env_open(env, path, flags | test_notls, 0664));
 	return env;
 }
 
@@ -264,6 +269,8 @@ int main(int argc, char **argv)
 	int major, minor, patch;
 	MDB_env *env;
 	unsigned int flags = 0;
+	if (getenv("CAPI_KEEP_SLOTS"))
+		test_notls = 0;
 	if (argc != 3 || (strcmp(argv[2], "0.9") && strcmp(argv[2], "1.0"))) {
 		fprintf(stderr, "usage: capi_writemap <scratch-dir> <0.9|1.0>\n");
 		return 2;

@@ -157,9 +157,14 @@ fn txnid_key(key: &[u8]) -> Result<u64> {
 /// order, or it has branch pages that share a child, and a walk would
 /// read the records of that child once per path to it (`KNOWN_C_BUGS.md`
 /// row 50). The function then returns `MDB_CORRUPTED`.
+///
+/// The key 0 is damage too, because the first transaction has the id 1. The
+/// writer takes an id of 0 for "no record read yet", and would read such a
+/// record twice (row 108).
 pub(crate) fn next_txnid_key(prev: Option<u64>, key: &[u8]) -> Result<u64> {
     let id = txnid_key(key)?;
     match prev {
+        _ if id == 0 => Err(corrupted()),
         Some(prev) if id <= prev => Err(corrupted()),
         _ => Ok(id),
     }

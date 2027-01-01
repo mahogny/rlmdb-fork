@@ -338,8 +338,7 @@ fail:
 
 Most programs will not notice any. The ones you might notice:
 
-* Read transactions are not tied to a thread (as if `MDB_NOTLS` were
-  always set).
+* Read transactions are not tied to a thread, also without `MDB_NOTLS`.
 * Opening the same environment twice in one process fails with `EBUSY`,
   read-only too, unless `MDB_NOLOCK` is used. C allows it, but it is
   unsafe there.

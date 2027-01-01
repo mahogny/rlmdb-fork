@@ -110,8 +110,9 @@ pub unsafe fn env_create(profile: Profile, env: *mut *mut MDB_env) -> c_int {
 ///   nested transactions.
 /// * `MDB_MAPASYNC` makes the syncs of an `MDB_WRITEMAP` environment
 ///   asynchronous.
-/// * `MDB_NOTLS` is accepted. This implementation always behaves that
-///   way.
+/// * `MDB_NOTLS` frees the reader slot of a read transaction when it ends.
+///   Without the flag the process keeps the slot for its next one. Read
+///   transactions are not tied to a thread either way.
 ///
 /// # Opening an environment twice
 ///

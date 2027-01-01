@@ -1824,3 +1824,123 @@ fn current_with_another_flag_on_a_single_item() {
         }
     }
 }
+
+/// An item is deleted with a cursor, and an append with the cursor is then
+/// refused. The refused append leaves the cursor on the last item, so there is
+/// no next one.
+#[test]
+fn next_after_a_delete_and_a_refused_append() {
+    for flags in [
+        DatabaseFlags::CREATE,
+        DatabaseFlags::CREATE | DatabaseFlags::DUP_SORT,
+    ] {
+        for by_other in [false, true] {
+            let dir = common::tempdir();
+            let env = env(dir.path());
+            let mut txn = env.begin_rw_txn().unwrap();
+            let db = txn.create_db(Some("d"), flags).unwrap();
+            let c = txn.open_cursor(db).unwrap();
+            for k in [b"a", b"b", b"c"] {
+                txn.cursor_put(c, k, b"v", WriteFlags::APPEND).unwrap();
+            }
+            if by_other {
+                txn.del(db, b"c", None).unwrap();
+            } else {
+                txn.cursor_del(c, WriteFlags::empty()).unwrap();
+            }
+            let put = txn.cursor_put(c, b"a", b"v", WriteFlags::APPEND);
+            let exists = rlmdb::MdbError::KeyExist.to_err_code();
+            assert_eq!(put.unwrap_err().to_err_code(), exists);
+            assert_eq!(
+                get(&mut txn, c, CursorOp::Next),
+                None,
+                "{flags:?} {by_other}"
+            );
+            assert_eq!(get(&mut txn, c, CursorOp::GetCurrent), item("b", "v"));
+        }
+    }
+}
+
+/// A transaction gives the main DB another order and aborts. The handles that
+/// it used stay open.
+#[test]
+fn an_undone_order_of_the_main_db_closes_no_handle() {
+    for nested in [false, true] {
+        let dir = common::tempdir();
+        let env = Environment::builder().max_dbs(8).open(dir.path()).unwrap();
+        let names = ["ab", "ba", "cz", "da", "zb"];
+        let dbs = names.map(|n| fill_db(&env, n, 1, 1));
+        let change = |txn: &mut rlmdb::RwTxn<'_>| {
+            for db in dbs {
+                assert!(txn.get(db, &0u32.to_be_bytes()).unwrap().is_some());
+            }
+            let order = DatabaseFlags::CREATE | DatabaseFlags::REVERSE_KEY;
+            txn.create_db(None, order).unwrap();
+        };
+        let mut txn = env.begin_rw_txn().unwrap();
+        if nested {
+            let mut child = txn.begin_nested_txn().unwrap();
+            change(&mut child);
+            child.abort();
+            txn.commit().unwrap();
+        } else {
+            change(&mut txn);
+            txn.abort();
+        }
+        let txn = env.begin_ro_txn().unwrap();
+        for (name, db) in names.iter().zip(dbs) {
+            let v = txn.get(db, &0u32.to_be_bytes());
+            assert!(v.unwrap().is_some(), "{name}, nested {nested}");
+        }
+    }
+}
+
+/// The lowest record of the free list is damaged: its key is 0, which is no
+/// transaction id. A writer that needs pages fails, and loses nothing
+/// (KNOWN_C_BUGS.md row 108).
+#[test]
+fn a_free_list_record_with_key_0_is_refused() {
+    let dir = common::tempdir();
+    let (first, ps) = {
+        let env = env(dir.path());
+        let db = Dbi::MAIN;
+        let mut txn = env.begin_rw_txn().unwrap();
+        put_all(&mut txn, db, 1000, 1);
+        txn.commit().unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        for k in 1..1000u32 {
+            txn.del(db, &k.to_be_bytes(), None).unwrap();
+        }
+        txn.commit().unwrap();
+        // The pages of the record may not be in use by the older snapshot.
+        for v in 2..4 {
+            let mut txn = env.begin_rw_txn().unwrap();
+            put_all(&mut txn, db, 1, v);
+            txn.commit().unwrap();
+        }
+        let txn = env.begin_ro_txn().unwrap();
+        let mut c = txn.cursor(Dbi::FREE).unwrap();
+        let (key, _) = c.first().unwrap().unwrap();
+        (key.to_vec(), env.page_size())
+    };
+    // A node is its size, its flags and the key size, then the key.
+    let path = dir.path().join("data.mdb");
+    let mut file = std::fs::read(&path).unwrap();
+    let mut patched = 0;
+    for at in (2 * ps..file.len() - 16).step_by(2) {
+        let node = &mut file[at..at + 16];
+        if node[2..8] == [0, 0, 0, 0, 8, 0] && node[8..] == first {
+            node[8..].fill(0);
+            patched += 1;
+        }
+    }
+    assert!(patched > 0);
+    std::fs::write(&path, &file).unwrap();
+    let env = env(dir.path());
+    let corrupted = rlmdb::MdbError::Corrupted.to_err_code();
+    assert_eq!(env.freelist().unwrap_err().to_err_code(), corrupted);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let put = txn.put(Dbi::MAIN, b"k", b"v", WriteFlags::empty());
+    let done = put.and_then(|()| txn.commit());
+    assert_eq!(done.unwrap_err().to_err_code(), corrupted);
+}

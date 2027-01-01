@@ -1506,6 +1506,8 @@ impl<'env> RwTxn<'env> {
         let core = &self.core;
         let w = self.w.cursors.cur_mut(mc);
         let mp = descend(core, w, db, cmp, None)?;
+        // See `cursor_last_for_append`.
+        w.flags &= !C_DEL;
         let nkeys = mp.num_keys();
         if nkeys == 0 {
             if !mp.is_leaf() {

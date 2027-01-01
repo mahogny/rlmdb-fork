@@ -77,3 +77,13 @@ fn forked_child_reopens_through_the_c_api_10() {
     assert_eq!(trace(&c), trace(&rust));
     assert!(!trace(&rust).is_empty());
 }
+
+/// The program with reader slots that the process keeps, which is how rlmdb
+/// works without `MDB_NOTLS`. C cannot run it that way.
+#[test]
+fn forked_child_reopens_with_kept_reader_slots() {
+    for lib in [Lib::Rust, Lib::Rust10] {
+        let scratch = builder().scratch(&format!("fork-kept-{}", lib.name()));
+        run_with_kept_slots("capi_fork", lib, &scratch, &[]);
+    }
+}

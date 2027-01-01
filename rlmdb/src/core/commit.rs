@@ -400,14 +400,11 @@ impl<'env> RwTxn<'env> {
             txnid,
         };
         drop(dbs);
-        // `metab` is what to write back if the write or the sync fails.
-        // It is the new page with the old `mm_last_pg` and `mm_txnid`, as
-        // in C.
-        let restore = env.meta_ids(toggle).map(|(last_pgno, txnid)| Meta {
-            last_pgno,
-            txnid,
-            ..meta
-        });
+        // What to write back if the write or the sync fails: the page as it
+        // is now. C writes the new page back with the old `mm_last_pg` and
+        // `mm_txnid`. That is a snapshot that never existed, and a rollback
+        // would go back to it (`KNOWN_C_BUGS.md` row 107).
+        let restore = env.stored_meta(toggle);
         if let Some(local) = env.local_shared() {
             local.set_txnid(began_as.wrapping_sub(1));
         }

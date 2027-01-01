@@ -177,3 +177,13 @@ fn writemap_limits_match_c() {
         }
     }
 }
+
+/// The program with reader slots that the process keeps, see
+/// [`run_with_kept_slots`].
+#[test]
+fn writemap_with_kept_reader_slots() {
+    for format in ["0.9", "1.0"] {
+        let scratch = builder().disk_scratch(&format!("writemap-kept-{format}"));
+        run_with_kept_slots("capi_writemap", Lib::RustApi, &scratch, &[format]);
+    }
+}

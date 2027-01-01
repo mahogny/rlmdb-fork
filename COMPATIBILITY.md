@@ -625,7 +625,8 @@ These are the flags of `mdb_env_open` and `EnvironmentFlags`:
 * **`MDB_NOLOCK`:** no lock file and no locking between processes, as in C.
   Read transactions of the process are tracked in memory. See
   [`MDB_NOLOCK`](#mdb_nolock) and [row 35](KNOWN_C_BUGS.md#row-35).
-* **`MDB_NOTLS`:** accepted, and always in effect. See [`MDB_NOTLS`: a
+* **`MDB_NOTLS`:** honoured. Read transactions are never tied to a thread,
+  with or without it. See [`MDB_NOTLS`: a
   superset](#mdb_notls-a-superset).
 * **`MDB_FIXEDMAP`:** accepted and ignored. The bit is recorded in a new file,
   and the address is 0.

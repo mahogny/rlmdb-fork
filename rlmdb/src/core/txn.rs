@@ -5,8 +5,9 @@
 //! This is `mdb_txn_begin(MDB_RDONLY)` → `mdb_txn_renew0` (mdb.c line
 //! 2758):
 //!
-//! 1. Claim a reader slot (`LockRegion::acquire_slot`). Like C with
-//!    `MDB_NOTLS`, every transaction owns its slot. [`RoTxn::reset`] keeps
+//! 1. Claim a reader slot (`LockRegion::acquire_slot`). It can be one that
+//!    the process kept from an ended transaction. Every transaction owns its
+//!    slot. [`RoTxn::reset`] keeps
 //!    it for a later [`InactiveTxn::renew`].
 //! 2. Publish the last committed txnid (`mti_txnid`) in the slot, and read
 //!    it again until it is stable. From then on writers will not reuse

@@ -47,6 +47,11 @@
 #include <unistd.h>
 #include "lmdb.h"
 
+/* MDB_NOTLS, or 0 if $CAPI_KEEP_SLOTS is set. Without the flag rlmdb keeps
+ * the reader slots of ended transactions. C needs the flag, because it allows
+ * one read transaction per thread without it. */
+static unsigned test_notls = MDB_NOTLS;
+
 static int checks, failures;
 
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
@@ -101,7 +106,7 @@ static MDB_env *open_env(const char *path)
 	MDB_env *env;
 	OK(mdb_env_create(&env));
 	OK(mdb_env_set_mapsize(env, 64 << 20));
-	OK(mdb_env_open(env, path, MDB_NOSYNC | MDB_NOTLS, 0664));
+	OK(mdb_env_open(env, path, MDB_NOSYNC | test_notls, 0664));
 	return env;
 }
 
@@ -182,7 +187,7 @@ static void child(MDB_env *inherited, const char *path)
 	/* A second open while the inherited handle is open. */
 	OK(mdb_env_create(&second));
 	OK(mdb_env_set_mapsize(second, 64 << 20));
-	rc = mdb_env_open(second, path, MDB_NOSYNC | MDB_NOTLS, 0664);
+	rc = mdb_env_open(second, path, MDB_NOSYNC | test_notls, 0664);
 	RC(rc, SECOND_OPEN);
 	mdb_env_close(second);
 
@@ -207,6 +212,8 @@ int main(int argc, char **argv)
 	int child_key, status = 0, dead = -1;
 	size_t snapshot;
 	pid_t pid;
+	if (getenv("CAPI_KEEP_SLOTS"))
+		test_notls = 0;
 
 	if (argc != 2) {
 		fprintf(stderr, "usage: capi_fork <scratch-dir>\n");

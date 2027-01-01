@@ -978,6 +978,12 @@ pub(crate) fn cursor_last<'t, const N: usize>(
 /// Here an empty leaf yields `None`, with the cursor before its first
 /// slot. `mc_ki` wraps to 0 when the caller moves it on. That is where C
 /// inserts whenever its garbage compares lower.
+///
+/// `C_DEL` is cleared. It says that an item was deleted at the position that
+/// the cursor leaves here. If the append then fails, `MDB_NEXT` would return
+/// the last item instead of `MDB_NOTFOUND`. C leaves the flag set, but its
+/// `C_EOF` comes first there. rlmdb takes `C_EOF` only as a hint
+/// (`KNOWN_C_BUGS.md` row 28).
 pub(crate) fn cursor_last_for_append<'t, const N: usize>(
     txn: &'t TxnCore<'_>,
     mc: &mut Cursor<'t, N>,
@@ -987,6 +993,7 @@ pub(crate) fn cursor_last_for_append<'t, const N: usize>(
     if !mc.is_initialized() || mc.top > 0 {
         mc.page_search(txn, None, PS_LAST)?;
     }
+    mc.flags &= !C_DEL;
     // The rest of `cursor_last`. It is not called, because it would search
     // again.
     let top = mc.top_page();

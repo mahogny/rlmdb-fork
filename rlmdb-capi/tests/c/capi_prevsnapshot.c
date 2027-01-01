@@ -52,6 +52,11 @@
 #include "rlmdb.h"
 #endif
 
+/* MDB_NOTLS, or 0 if $CAPI_KEEP_SLOTS is set. Without the flag rlmdb keeps
+ * the reader slots of ended transactions. C needs the flag, because it allows
+ * one read transaction per thread without it. */
+static unsigned test_notls = MDB_NOTLS;
+
 static int checks, failures;
 
 #define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
@@ -116,7 +121,7 @@ static int open_env(const char *name, unsigned flags, MDB_env **envp)
 	MDB_env *env = create_env();
 	int rc;
 	env_path(path, sizeof(path), name);
-	rc = mdb_env_open(env, path, flags | MDB_NOTLS, 0664);
+	rc = mdb_env_open(env, path, flags | test_notls, 0664);
 	if (rc) {
 		mdb_env_close(env);
 		env = NULL;
@@ -421,12 +426,12 @@ static void test_shared(const char *path)
 	MDB_txn *txn;
 
 	env = create_env();
-	RC(mdb_env_open(env, path, MDB_PREVSNAPSHOT | MDB_NOTLS, 0664), MDB_ENV_BUSY);
+	RC(mdb_env_open(env, path, MDB_PREVSNAPSHOT | test_notls, 0664), MDB_ENV_BUSY);
 	T("shared: writer: busy");
 	mdb_env_close(env);
 
 	env = create_env();
-	OK(mdb_env_open(env, path, MDB_PREVSNAPSHOT | MDB_RDONLY | MDB_NOTLS, 0664));
+	OK(mdb_env_open(env, path, MDB_PREVSNAPSHOT | MDB_RDONLY | test_notls, 0664));
 	T("shared: read-only: flag %#x, last txnid %zu, %s", prev_flag(env), last_txnid(env),
 		contents(env));
 	OK(mdb_txn_begin(env, NULL, MDB_RDONLY, &txn));
@@ -437,6 +442,8 @@ static void test_shared(const char *path)
 
 int main(int argc, char **argv)
 {
+	if (getenv("CAPI_KEEP_SLOTS"))
+		test_notls = 0;
 	if (!(argc == 3 || (argc == 5 && !strcmp(argv[3], "shared")))
 		|| (strcmp(argv[2], "0.9") && strcmp(argv[2], "1.0"))) {
 		fprintf(stderr, "usage: capi_prevsnapshot <scratch-dir> <0.9|1.0> [shared <env>]\n");

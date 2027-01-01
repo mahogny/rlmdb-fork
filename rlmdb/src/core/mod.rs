@@ -27,10 +27,9 @@
 //! * A [`Dbi`] is a plain `Copy` handle, as in C. Using it after
 //!   [`Environment::close_db`] yields [`MdbError::BadDbi`](crate::MdbError).
 //!
-//! Read transactions are never bound to a thread: this crate always
-//! behaves like `MDB_NOTLS`. That is compatible with every C peer,
-//! because the flag is a per-process choice that the lock file does not
-//! record.
+//! Read transactions are never bound to a thread, also without
+//! `MDB_NOTLS`. That is compatible with every C peer, because the flag is a
+//! per-process choice that the lock file does not record.
 //!
 //! Where C 0.9.38 has a plain bug that does not affect the files, this
 //! module does the obviously correct thing instead. `KNOWN_C_BUGS.md`

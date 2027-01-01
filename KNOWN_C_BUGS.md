@@ -137,6 +137,8 @@ leave the rest to the section.
 | [104](#row-104) | `mdb_pages_xkeep` | Reads a stale slot, and can then keep a page that it should spill. | Checks the index. | Layout can differ |
 | [105](#row-105) | `mdb_cursor_put` | `MDB_CURRENT` with a second flag writes into the duplicates of another key. | Replaces the item. | None |
 | [106](#row-106) | 1.0 `mdb_env_incr_dumpfd` | After a rollback, a loaded dump can be rolled back to a damaged snapshot. | Dumps the undone meta page. | See details |
+| [107](#row-107) | `mdb_env_write_meta` | A failed commit leaves a previous snapshot that never existed. | Puts the old page back. | None |
+| [108](#row-108) | `mdb_page_alloc`, `mdb_freelist_save` | A damaged free-list key 0 is read twice; live pages are reused. | `MDB_CORRUPTED` | None |
 
 ## Details
 
@@ -3856,7 +3858,8 @@ Other processes do not find them.
 
 **What rlmdb does.** The comparison function of a transaction follows from
 the flags of its snapshot. The abort undoes both. The same holds for a nested
-transaction: its parent goes on in the order of the parent's flags.
+transaction: its parent goes on in the order of the parent's flags. The
+handles that the transaction used stay open.
 
 **Interop impact.** The file of a C process that did this is out of order,
 for C and for rlmdb.
@@ -4022,9 +4025,15 @@ memory that it should write.
 **What rlmdb does.** It checks the index first.
 
 **Interop impact.** The two can spill different pages in such a transaction.
-The files can then have another layout, and the same contents. This is the
-one known exception to equal spill decisions. It was only seen with a very
-small limit of dirty pages.
+The files can then have another layout, and the same contents. It was only
+seen with a very small limit of dirty pages.
+
+There is one other known case where the two spill different pages. A delete
+can leave another cursor on a key whose duplicates are in a sub-database.
+rlmdb sets up the sub-cursor of that cursor ([row 18](#row-18),
+[row 28](#row-28)), and so keeps the pages of that sub-database in memory. C
+leaves the sub-cursor unset, or on the duplicates of the key before. This was
+only seen with limits of 31 and 63 dirty pages.
 
 <a id="row-105"></a>
 ### Row 105: `MDB_CURRENT` with a second flag writes into another key
@@ -4072,6 +4081,61 @@ one right before the current one. That covers dumps made by C.
 
 **Interop impact.** Such a dump has one page more than that of C. C can load
 it.
+
+<a id="row-107"></a>
+### Row 107: A failed commit leaves a snapshot that never existed
+
+**Where in C.** `mdb.c`, `mdb_env_write_meta` (0.9 lines 4008 and 4049, 1.0
+lines 4957 and 4998). Before it writes the new meta page, it keeps the old
+`mm_last_pg` and `mm_txnid` of that page.
+
+**What C does.** If the write or the sync of the page fails, C writes the page
+again with the old two fields. The trees in it are still those of the failed
+commit. So the page has the txnid of the snapshot before the newest, and trees
+that were never committed.
+
+The newest snapshot is on the other page and is not affected. But
+`mdb_env_rollback` and `MDB_PREVSNAPSHOT` (both 1.0) go back to the page with
+the wrong trees. The rollback also erases the good page. After that, reads
+fail with `MDB_PAGE_NOTFOUND`, or they return data of the failed commit.
+
+**What rlmdb does.** It reads the whole old page before the write, and writes
+that back.
+
+[Row 64](#row-64) is the same problem in the write that a rollback itself
+does.
+
+**Interop impact.** None. Both pages hold real snapshots.
+
+**Tests.** `rlmdb/tests/prev_snapshot.rs`,
+`a_failed_commit_keeps_the_previous_snapshot`.
+
+<a id="row-108"></a>
+### Row 108: A free-list record with key 0 is read twice
+
+**Where in C.** `mdb.c`, `mdb_page_alloc` (0.9 line 2298, 1.0 line 2791) and
+`mdb_freelist_save` (0.9 line 3251, 1.0 line 3952). Both use `me_pglast`, the
+key of the last record read. 0 means that none was read yet.
+
+**What C does.** The keys are transaction ids, which start at 1. In a damaged
+file the lowest key can be 0. Two things then go wrong:
+
+* When the pages of the record are used up, C reads the same record again. It
+  hands out the same pages a second time.
+* A commit does not delete the record, because it looks as if none was read.
+  The free list then names pages that are in use. Later transactions overwrite
+  them.
+
+The file named no live page before. The writer makes that damage itself, and
+its commits succeed.
+
+**What rlmdb does.** A key of 0 is `MDB_CORRUPTED`. That holds for the page
+allocation, for `Environment::freelist` and for the compacting copy.
+
+**Interop impact.** None. No writer stores such a key.
+
+**Tests.** `rlmdb/tests/write_review.rs`,
+`a_free_list_record_with_key_0_is_refused`.
 
 ## LMDB 1.0
 

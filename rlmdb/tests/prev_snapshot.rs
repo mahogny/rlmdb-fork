@@ -1022,3 +1022,48 @@ fn a_failed_commit_of_flags_leaves_a_whole_snapshot() {
         );
     }
 }
+
+/// The write of the meta page of a commit fails. The snapshot before the
+/// newest is then still whole, for a rollback and for the flag
+/// (`KNOWN_C_BUGS.md` row 107).
+#[test]
+fn a_failed_commit_keeps_the_previous_snapshot() {
+    let none = EnvironmentFlags::empty();
+    for format in FORMATS {
+        for map in [none, EnvironmentFlags::WRITE_MAP] {
+            for rollback in [false, true] {
+                let what = format!("{format:?} {map:?} rollback {rollback}");
+                let dir = common::tempdir();
+                {
+                    let env = open(dir.path(), format, map).unwrap();
+                    for v in 1..=3 {
+                        let mut txn = env.begin_rw_txn().unwrap();
+                        fill(&mut txn, if v == 3 { RECORDS } else { 50 }, v);
+                        if v == 3 {
+                            env.fail_next_meta_sync(5);
+                            assert!(txn.commit().is_err(), "{what}");
+                        } else {
+                            txn.commit().unwrap();
+                        }
+                    }
+                }
+                let env = if rollback {
+                    let env = open(dir.path(), format, map).unwrap();
+                    env.rollback(2).unwrap();
+                    env
+                } else {
+                    open(dir.path(), format, map | EnvironmentFlags::PREV_SNAPSHOT).unwrap()
+                };
+                let txn = env.begin_ro_txn().unwrap();
+                assert_eq!(txn.id(), 1, "{what}");
+                let mut c = txn.cursor(Dbi::MAIN).unwrap();
+                let mut n = 0;
+                while let Some((_, v)) = c.next().unwrap() {
+                    assert_eq!(v[0], 1, "{what}");
+                    n += 1;
+                }
+                assert_eq!(n, 50, "{what}");
+            }
+        }
+    }
+}

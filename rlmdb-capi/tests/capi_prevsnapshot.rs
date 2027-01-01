@@ -204,3 +204,13 @@ fn prev_snapshot_next_to_another_process() {
         audit(&dir, format);
     }
 }
+
+/// The program with reader slots that the process keeps, see
+/// [`run_with_kept_slots`].
+#[test]
+fn prev_snapshot_with_kept_reader_slots() {
+    for format in ["0.9", "1.0"] {
+        let scratch = builder().scratch(&format!("prevsnapshot-kept-{format}"));
+        run_with_kept_slots("capi_prevsnapshot", Lib::RustApi, &scratch, &[format]);
+    }
+}

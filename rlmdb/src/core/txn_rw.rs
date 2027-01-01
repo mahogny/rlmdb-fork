@@ -659,7 +659,16 @@ impl<'env> RwTxn<'env> {
         if candidates.is_empty() {
             return;
         }
-        self.core.dbs.get_mut()[MAIN_DBI as usize].db = main;
+        // The old tree is searched in its own order. The transaction may have
+        // given the main DB another one, which ends with it.
+        let order = DbiRegistry::comparators(
+            &registry.read()[MAIN_DBI as usize],
+            MAIN_DBI as usize,
+            main.flags,
+        );
+        let view = &mut self.core.dbs.get_mut()[MAIN_DBI as usize];
+        view.db = main;
+        (view.key_cmp, view.dup_cmp) = order;
         for i in candidates {
             let Some((name, seq)) = registry.name_of(i) else {
                 continue;

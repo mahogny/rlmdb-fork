@@ -2050,7 +2050,8 @@ static void test_nested(void)
 	OK(mdb_dbi_open(parent, NULL, 0, &db));
 	OK(mdb_txn_begin(small_env, parent, 0, &child));
 	{
-		char big[3000];
+		/* static, because d still points at it after the loop */
+		static char big[3000];
 		memset(big, 'x', sizeof(big));
 		for (i = 0; i < 100000; i++) {
 			snprintf(key, sizeof(key), "%08d", i);

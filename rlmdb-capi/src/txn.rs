@@ -3,7 +3,8 @@
 //! Read transactions are not bound to a thread. C's rule "one read
 //! transaction per thread", which applies without `MDB_NOTLS`, is not
 //! enforced. This allows everything that C allows. Every transaction owns
-//! its reader slot from begin to abort, as with `MDB_NOTLS` in C.
+//! its reader slot from begin to abort. After that the process keeps the
+//! slot for its next read transaction, unless `MDB_NOTLS` is set.
 //!
 //! Write transactions follow C's thread rule: a write transaction must be
 //! committed or aborted on the thread that began it. The reason is the

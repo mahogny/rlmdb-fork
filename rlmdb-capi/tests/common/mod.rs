@@ -1300,3 +1300,25 @@ pub fn copy_env(from: &Path, to: &Path) {
         }
     }
 }
+
+/// Runs the C test program `name` without `MDB_NOTLS`, so that rlmdb keeps the
+/// reader slots of ended transactions. It must report no failure.
+///
+/// This is for the Rust libraries only. C allows one read transaction per
+/// thread without the flag, and these programs have more.
+#[allow(dead_code)]
+pub fn run_with_kept_slots(name: &str, lib: Lib, scratch: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new(builder().test_program(name, lib))
+        .env("CAPI_KEEP_SLOTS", "1")
+        .arg(scratch)
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stderr.is_empty() && stdout.trim_end().ends_with(" 0 failures"),
+        "{name} {args:?} against the {lib:?} library: {}\n{stdout}{stderr}",
+        out.status
+    );
+}
