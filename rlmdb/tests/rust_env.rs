@@ -695,14 +695,14 @@ fn reader_slots_lifecycle() {
     let t4 = env.begin_ro_txn().unwrap();
     assert_eq!(t4.reader_slot(), Some(0));
     drop((t2, t3, t4));
-    assert!(env.reader_list().unwrap().is_empty());
+    // One thread keeps one slot, and gives the others back.
+    let kept = env.reader_list().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].pid == pid && kept[0].txnid.is_none());
     // numreaders is a high-water mark.
     assert_eq!(env.info().unwrap().num_readers, 3);
     assert_eq!(env.reader_check().unwrap(), 0);
-    assert_eq!(
-        rlmdb::format_reader_list(&env.reader_list().unwrap()),
-        "(no active readers)\n"
-    );
+    assert_eq!(rlmdb::format_reader_list(&[]), "(no active readers)\n");
 }
 
 #[test]
@@ -732,7 +732,11 @@ fn transactions_move_between_threads() {
             h.join().unwrap();
         }
     });
-    assert!(env.reader_list().unwrap().is_empty());
+    // Kept slots pin nothing, and there are no more than there were
+    // transactions at one time.
+    let kept = env.reader_list().unwrap();
+    assert!(kept.len() <= 9, "{kept:?}");
+    assert!(kept.iter().all(|r| r.txnid.is_none()), "{kept:?}");
 }
 
 #[test]

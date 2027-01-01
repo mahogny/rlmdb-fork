@@ -448,7 +448,7 @@ impl<'env> RwTxn<'env> {
         let write_map = env.write_map();
         if write_map {
             core.dirty
-                .use_map(Some((Arc::clone(&core.map), env.page_size())));
+                .use_map(Some((Arc::clone(&*core.map), env.page_size())));
         }
         let dirty_room = if write_map && !env.layout().spills_with_write_map() {
             usize::MAX / 2
@@ -888,16 +888,8 @@ impl<'env> RwTxn<'env> {
             custom_cmp: None,
             custom_dcmp: None,
         };
-        let i = match unused {
-            Some(i) => {
-                slots[i] = entry;
-                i
-            }
-            None => {
-                slots.push(entry);
-                slots.len() - 1
-            }
-        };
+        let i = unused.unwrap_or(slots.len());
+        slots.set(i, entry);
         let seq = env.dbis.bump_seq(i);
         let (key_cmp, dup_cmp) = DbiRegistry::comparators(&slots[i], i, db.flags);
         drop(slots);

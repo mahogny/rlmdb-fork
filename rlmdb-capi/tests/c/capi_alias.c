@@ -67,24 +67,32 @@ static int collect(const char *msg, void *ctx)
 }
 
 /* The first handle is as it was: me_numreaders is `nreaders`,
- * mdb_reader_list has one reader (this process, at txnid 1), and the held
- * value is as copied. */
+ * mdb_reader_list has one reader with a snapshot (this process, at txnid
+ * 1), and the held value is as copied. The process may also have slots
+ * without a snapshot, which it keeps for its next read transactions. */
 static void check_first(MDB_env *env, unsigned nreaders, const MDB_val *held,
 	const unsigned char *copy, const char *after)
 {
 	MDB_envinfo info;
 	struct buf list = { "", 0 };
-	char pid[32];
 	const char *line;
-	int before = failures;
+	int before = failures, active = 0;
 
 	OK(mdb_env_info(env, &info));
 	CHECK(info.me_numreaders == nreaders);
 	OK(mdb_reader_list(env, collect, &list));
-	snprintf(pid, sizeof(pid), "\n%10d ", (int)getpid());
-	line = strstr(list.s, pid);
-	CHECK(line != NULL && strchr(line + 1, '\n') == list.s + list.n - 1);
-	CHECK(list.n >= 3 && strcmp(list.s + list.n - 3, " 1\n") == 0);
+	/* The first line is the heading. */
+	for (line = strchr(list.s, '\n'); line && line[1]; line = strchr(line + 1, '\n')) {
+		int pid = 0;
+		char txnid[32] = "";
+		CHECK(sscanf(line + 1, "%d %*s %31s", &pid, txnid) == 2);
+		CHECK(pid == (int)getpid());
+		if (strcmp(txnid, "-") == 0)
+			continue;
+		CHECK(strcmp(txnid, "1") == 0);
+		active++;
+	}
+	CHECK(active == 1);
 	CHECK(held->mv_size == VALSIZE && memcmp(held->mv_data, copy, VALSIZE) == 0);
 	if (failures != before)
 		fprintf(stderr, "  after %s; reader list:\n%s", after, list.s);

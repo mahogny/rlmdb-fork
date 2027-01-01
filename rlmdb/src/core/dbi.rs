@@ -43,8 +43,9 @@
 //! (`KNOWN_C_BUGS.md` row 99).
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::ops::Range;
+use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock, RwLockWriteGuard};
 
 use crate::cmp::{CmpFn, Comparator};
 use crate::consts::*;
@@ -122,8 +123,75 @@ pub(crate) struct DbiSlot {
     pub(crate) custom_dcmp: Option<CmpFn>,
 }
 
+/// What a transaction needs to know of a slot at its first use, in a form
+/// that is read without the lock of the table. See [`DbiRegistry::view`].
+#[derive(Default)]
+struct SlotView {
+    /// The [`name_id`] of the name.
+    name_id: AtomicU64,
+    /// The flags of the slot, and the `VIEW_` bits.
+    bits: AtomicU32,
+}
+
+/// The slot is open for every transaction (`DbiSlot::valid`).
+const VIEW_VALID: u32 = 1 << 16;
+/// The slot has a comparison function of the program. The view does not say
+/// which one.
+const VIEW_CUSTOM: u32 = 1 << 17;
+
+/// The DBI table, locked for changes ([`DbiRegistry::write`]). Dropping it
+/// publishes the views of the changed slots.
+pub(crate) struct SlotsGuard<'a> {
+    registry: &'a DbiRegistry,
+    slots: RwLockWriteGuard<'a, Vec<DbiSlot>>,
+    /// The range that holds every slot that may have changed. A program can
+    /// have thousands of databases, and most changes are to one slot.
+    changed: Range<usize>,
+}
+
+impl SlotsGuard<'_> {
+    /// Slot `i`, to change it.
+    pub(crate) fn slot_mut(&mut self, i: usize) -> Option<&mut DbiSlot> {
+        let slot = self.slots.get_mut(i)?;
+        self.changed = if self.changed.is_empty() {
+            i..i + 1
+        } else {
+            self.changed.start.min(i)..self.changed.end.max(i + 1)
+        };
+        Some(slot)
+    }
+
+    /// Puts `slot` in slot `i`, which is in use already or the next one.
+    pub(crate) fn set(&mut self, i: usize, slot: DbiSlot) {
+        if i == self.slots.len() {
+            self.slots.push(DbiSlot::default());
+        }
+        if let Some(dst) = self.slot_mut(i) {
+            *dst = slot;
+        }
+    }
+}
+
+impl std::ops::Deref for SlotsGuard<'_> {
+    type Target = Vec<DbiSlot>;
+    fn deref(&self) -> &Vec<DbiSlot> {
+        &self.slots
+    }
+}
+
+impl Drop for SlotsGuard<'_> {
+    fn drop(&mut self) {
+        self.registry.store_views(&self.slots, self.changed.clone());
+        self.registry.version.fetch_add(1, Ordering::Release);
+    }
+}
+
 /// The environment's DBI table.
 pub(crate) struct DbiRegistry {
+    /// The views of the slots, one per possible slot.
+    views: Box<[SlotView]>,
+    /// Odd while the table is being changed. It grows with every change.
+    version: AtomicU64,
     /// `me_dbxs`/`me_dbflags`; `len()` is `me_numdbs`.
     slots: RwLock<Vec<DbiSlot>>,
     /// `me_dbiseqs`, one per possible slot (`me_maxdbs`).
@@ -141,11 +209,18 @@ impl DbiRegistry {
             valid: true,
             ..DbiSlot::default()
         };
-        DbiRegistry {
+        let registry = DbiRegistry {
+            views: (0..total).map(|_| SlotView::default()).collect(),
+            version: AtomicU64::new(0),
             slots: RwLock::new(vec![core.clone(), core]),
             seqs: (0..total).map(|_| AtomicU32::new(0)).collect(),
             reserved: Mutex::new(Vec::new()),
-        }
+        };
+        // Publishes the views of the core slots.
+        let mut slots = registry.write();
+        slots.changed = 0..slots.len();
+        drop(slots);
+        registry
     }
 
     /// `me_maxdbs`: total number of slots including the core DBs.
@@ -203,8 +278,61 @@ impl DbiRegistry {
         self.slots.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn write(&self) -> std::sync::RwLockWriteGuard<'_, Vec<DbiSlot>> {
-        self.slots.write().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn write(&self) -> SlotsGuard<'_> {
+        let slots = self.slots.write().unwrap_or_else(|e| e.into_inner());
+        self.version.fetch_add(1, Ordering::Relaxed);
+        // Orders the odd version before the stores of `store_views`.
+        fence(Ordering::Release);
+        SlotsGuard {
+            registry: self,
+            slots,
+            changed: 0..0,
+        }
+    }
+
+    /// Stores the views of the slots in `changed`. The version is odd.
+    fn store_views(&self, slots: &[DbiSlot], changed: Range<usize>) {
+        let all = self.views.iter().zip(slots);
+        for (view, slot) in all.skip(changed.start).take(changed.len()) {
+            let custom = slot.custom_cmp.is_some() || slot.custom_dcmp.is_some();
+            let bits = u32::from(slot.flags)
+                | if slot.valid { VIEW_VALID } else { 0 }
+                | if custom { VIEW_CUSTOM } else { 0 };
+            view.bits.store(bits, Ordering::Relaxed);
+            let id = slot.name.as_deref().map_or(0, name_id);
+            view.name_id.store(id, Ordering::Relaxed);
+        }
+    }
+
+    /// Reads slot `i` without the lock: its flags, its [`name_id`] and its
+    /// sequence number, all from one moment.
+    ///
+    /// Every transaction looks at the slots that it uses. With the lock, the
+    /// threads of a program would wait for each other there.
+    ///
+    /// Returns `None` if the caller must look at the slot itself, under the
+    /// lock. That is so in these cases:
+    ///
+    /// * The table is being changed.
+    /// * The slot is not open for every transaction.
+    /// * The slot has a comparison function of the program.
+    fn view(&self, i: usize) -> Option<(u16, u64, u32)> {
+        let version = self.version.load(Ordering::Acquire);
+        if version & 1 != 0 {
+            return None;
+        }
+        let view = self.views.get(i)?;
+        let bits = view.bits.load(Ordering::Relaxed);
+        let name_id = view.name_id.load(Ordering::Relaxed);
+        let seq = self.seq(i);
+        // Orders the loads above before the second look at the version.
+        fence(Ordering::Acquire);
+        let same = self.version.load(Ordering::Relaxed) == version;
+        (same && bits & (VIEW_VALID | VIEW_CUSTOM) == VIEW_VALID).then_some((
+            bits as u16,
+            name_id,
+            seq,
+        ))
     }
 
     fn reservations(&self) -> std::sync::MutexGuard<'_, Vec<(usize, u64)>> {
@@ -264,7 +392,7 @@ impl DbiRegistry {
     /// the database in its snapshot, and the handle not open yet.
     fn publish_committed(&self, i: usize, seq: u32, txnid: u64) -> bool {
         let mut slots = self.write();
-        let Some(slot) = slots.get_mut(i).filter(|s| s.name.is_some()) else {
+        let Some(slot) = slots.slot_mut(i).filter(|s| s.name.is_some()) else {
             return false;
         };
         if self.seq(i) != seq {
@@ -289,7 +417,7 @@ impl DbiRegistry {
     /// reader's.
     pub(crate) fn finish_new(&self, i: usize, seq: u32, keep: bool, flags: u16) {
         let mut slots = self.write();
-        let Some(slot) = slots.get_mut(i).filter(|s| s.name.is_some()) else {
+        let Some(slot) = slots.slot_mut(i).filter(|s| s.name.is_some()) else {
             return;
         };
         if self.seq(i) != seq {
@@ -314,7 +442,7 @@ impl DbiRegistry {
     /// the flags of the new database with those of the slot.
     pub(crate) fn set_new_flags(&self, i: usize, seq: u32, flags: u16) -> Option<u16> {
         let mut slots = self.write();
-        let slot = slots.get_mut(i).filter(|s| s.name.is_some())?;
+        let slot = slots.slot_mut(i).filter(|s| s.name.is_some())?;
         if self.seq(i) != seq {
             return None;
         }
@@ -327,7 +455,7 @@ impl DbiRegistry {
     /// that of another database.
     pub(crate) fn close_at(&self, i: usize, seq: u32) {
         let mut slots = self.write();
-        if let Some(slot) = slots.get_mut(i).filter(|s| s.name.is_some()) {
+        if let Some(slot) = slots.slot_mut(i).filter(|s| s.name.is_some()) {
             if self.seq(i) == seq {
                 *slot = DbiSlot::default();
                 self.bump_seq(i);
@@ -343,7 +471,7 @@ impl DbiRegistry {
             return;
         }
         let mut slots = self.write();
-        if let Some(slot) = slots.get_mut(i) {
+        if let Some(slot) = slots.slot_mut(i) {
             if slot.name.is_some() {
                 *slot = DbiSlot::default();
                 self.seqs[i].fetch_add(1, Ordering::SeqCst);
@@ -363,9 +491,9 @@ impl DbiRegistry {
     /// transactions.
     pub(crate) fn close_unpublished(&self) {
         let mut slots = self.write();
-        for (i, slot) in slots.iter_mut().enumerate().skip(CORE_DBS as usize) {
-            if slot.name.is_some() && !slot.valid {
-                *slot = DbiSlot::default();
+        for i in CORE_DBS as usize..slots.len() {
+            if slots[i].name.is_some() && !slots[i].valid {
+                slots.set(i, DbiSlot::default());
                 self.bump_seq(i);
             }
         }
@@ -386,7 +514,7 @@ impl DbiRegistry {
     /// through one of them.
     pub(crate) fn reopen(&self, i: usize, slot: DbiSlot) -> Option<u32> {
         let mut slots = self.write();
-        let dst = slots.get_mut(i)?;
+        let dst = slots.slot_mut(i)?;
         if dst.name.is_some() {
             if dst.name == slot.name {
                 dst.custom_cmp = dst.custom_cmp.or(slot.custom_cmp);
@@ -398,10 +526,10 @@ impl DbiRegistry {
             .iter()
             .position(|s| s.name.is_some() && s.name == slot.name);
         if let Some(other) = other {
-            slots[other] = DbiSlot::default();
+            slots.set(other, DbiSlot::default());
             self.bump_seq(other);
         }
-        slots[i] = slot;
+        slots.set(i, slot);
         Some(self.bump_seq(i))
     }
 
@@ -413,14 +541,14 @@ impl DbiRegistry {
     pub(crate) fn reopen_unused(&self, i: usize, slot: DbiSlot) {
         let mut slots = self.write();
         let open = slots
-            .iter_mut()
-            .find(|s| s.name.is_some() && s.name == slot.name);
-        if let Some(open) = open {
+            .iter()
+            .position(|s| s.name.is_some() && s.name == slot.name);
+        if let Some(open) = open.and_then(|open| slots.slot_mut(open)) {
             open.custom_cmp = open.custom_cmp.or(slot.custom_cmp);
             open.custom_dcmp = open.custom_dcmp.or(slot.custom_dcmp);
             return;
         }
-        if let Some(dst) = slots.get_mut(i).filter(|s| s.name.is_none()) {
+        if let Some(dst) = slots.slot_mut(i).filter(|s| s.name.is_none()) {
             *dst = slot;
             self.bump_seq(i);
         }
@@ -430,7 +558,7 @@ impl DbiRegistry {
     pub(crate) fn set_comparator(&self, dbi: Dbi, cmp: Option<CmpFn>, dup: bool) -> Result<()> {
         let mut slots = self.write();
         let slot = slots
-            .get_mut(dbi.0 as usize)
+            .slot_mut(dbi.0 as usize)
             .filter(|s| s.valid && dbi.0 != FREE_DBI)
             .ok_or_else(Error::einval)?;
         if dup {
@@ -585,9 +713,11 @@ impl TxnDb {
 pub(crate) fn init_txn_dbs(registry: &DbiRegistry, dbs: &mut Vec<TxnDb>, core_dbs: &[Db; 2]) {
     dbs.clear();
     dbs.resize(registry.capacity(), TxnDb::UNKNOWN);
-    let slots = registry.read();
     for i in 0..CORE_DBS as usize {
-        let (key_cmp, dup_cmp) = DbiRegistry::comparators(&slots[i], i, core_dbs[i].flags);
+        let (key_cmp, dup_cmp) = match registry.view(i) {
+            Some(_) => DbiRegistry::comparators(&DbiSlot::default(), i, core_dbs[i].flags),
+            None => DbiRegistry::comparators(&registry.read()[i], i, core_dbs[i].flags),
+        };
         dbs[i] = TxnDb {
             db: core_dbs[i],
             state: if i == FREE_DBI as usize {
@@ -718,19 +848,28 @@ impl TxnCore<'_> {
     #[cold]
     fn first_use(&self, i: usize) -> Result<TxnDb> {
         let registry = &self.env.dbis;
-        let slots = registry.read();
-        let slot = slots.get(i).filter(|s| s.valid).ok_or_else(Error::einval)?;
-        let (key_cmp, dup_cmp) = DbiRegistry::comparators(slot, i, slot.flags);
+        let (flags, name_id, seq, (key_cmp, dup_cmp)) = match registry.view(i) {
+            Some((flags, name_id, seq)) => {
+                let order = DbiRegistry::comparators(&DbiSlot::default(), i, flags);
+                (flags, name_id, seq, order)
+            }
+            None => {
+                let slots = registry.read();
+                let slot = slots.get(i).filter(|s| s.valid).ok_or_else(Error::einval)?;
+                let order = DbiRegistry::comparators(slot, i, slot.flags);
+                let id = slot.name.as_deref().map_or(0, name_id);
+                (slot.flags, id, registry.seq(i), order)
+            }
+        };
         let entry = TxnDb {
-            db: Db::empty(slot.flags),
+            db: Db::empty(flags),
             state: DB_VALID | DB_USRVALID | DB_STALE,
             gen: self.dbs.borrow()[i].gen,
-            seq: registry.seq(i),
+            seq,
             key_cmp,
             dup_cmp,
-            name_id: slot.name.as_deref().map_or(0, name_id),
+            name_id,
         };
-        drop(slots);
         self.dbs.borrow_mut()[i] = entry;
         Ok(entry)
     }
@@ -887,16 +1026,8 @@ impl TxnCore<'_> {
             custom_cmp: None,
             custom_dcmp: None,
         };
-        let i = match unused {
-            Some(i) => {
-                slots[i] = slot;
-                i
-            }
-            None => {
-                slots.push(slot);
-                slots.len() - 1
-            }
-        };
+        let i = unused.unwrap_or(slots.len());
+        slots.set(i, slot);
         let seq = registry.seqs[i].fetch_add(1, Ordering::SeqCst) + 1;
         let (key_cmp, dup_cmp) = DbiRegistry::comparators(&slots[i], i, db.flags);
         drop(slots);
@@ -1025,7 +1156,7 @@ impl TxnCore<'_> {
     ///
     /// Registers the slot of the view again and returns its handle.
     /// `None` if the transaction has no such view.
-    pub(crate) fn reopen_live_view(&self, slots: &mut Vec<DbiSlot>, name: &[u8]) -> Option<Dbi> {
+    pub(crate) fn reopen_live_view(&self, slots: &mut SlotsGuard<'_>, name: &[u8]) -> Option<Dbi> {
         let id = name_id(name);
         let mut dbs = self.dbs.borrow_mut();
         let i = (CORE_DBS as usize..dbs.len()).find(|&i| {
@@ -1043,13 +1174,10 @@ impl TxnCore<'_> {
             custom_cmp: None,
             custom_dcmp: None,
         };
-        if i < slots.len() {
-            slots[i] = slot;
-        } else if i == slots.len() {
-            slots.push(slot);
-        } else {
+        if i > slots.len() {
             return None;
         }
+        slots.set(i, slot);
         e.seq = self.env.dbis.bump_seq(i);
         Some(Dbi(i as u32))
     }
@@ -1173,7 +1301,7 @@ impl TxnCore<'_> {
         if entry.seq != registry.seq(i) {
             return Err(MdbError::BadDbi.into());
         }
-        let slot = slots.get_mut(i).ok_or_else(Error::einval)?;
+        let slot = slots.slot_mut(i).ok_or_else(Error::einval)?;
         if dup {
             slot.custom_dcmp = cmp;
         } else {
@@ -1332,5 +1460,55 @@ mod tests {
         txn.commit().unwrap();
         let ro = env.begin_ro_txn().unwrap();
         assert_eq!(ro.open_db_bytes(Some(b"\xff\xfe")).unwrap(), db);
+    }
+
+    /// The view of a slot is always that of one moment, while another thread
+    /// changes the table.
+    #[test]
+    fn a_view_is_never_half_changed() {
+        use super::{name_id, DbiRegistry, DbiSlot, Ordering, CORE_DBS};
+
+        let registry = DbiRegistry::new(1);
+        let i = CORE_DBS as usize;
+        let names = [&b"a"[..], &b"b"[..]];
+        let put = |n: usize| {
+            let mut slots = registry.write();
+            let slot = DbiSlot {
+                name: Some(names[n % 2].into()),
+                flags: (n % 2) as u16,
+                valid: true,
+                ..DbiSlot::default()
+            };
+            slots.set(i, slot);
+            // An even number goes with "a", an odd one with "b".
+            registry.seqs[i].store(n as u32, Ordering::SeqCst);
+        };
+        put(0);
+        assert_eq!(registry.view(i), Some((0, name_id(b"a"), 0)));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        if let Some((flags, id, seq)) = registry.view(i) {
+                            assert_eq!(u32::from(flags), seq % 2);
+                            assert_eq!(id, name_id(names[seq as usize % 2]));
+                        }
+                    }
+                });
+            }
+            for n in 1..100_000 {
+                put(n);
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        // A slot that is not open for everyone, or that has a comparison
+        // function of the program, has no view.
+        registry.write().slot_mut(i).unwrap().valid = false;
+        assert_eq!(registry.view(i), None);
+        registry.write().slot_mut(i).unwrap().valid = true;
+        assert!(registry.view(i).is_some());
+        registry.write().slot_mut(i).unwrap().custom_cmp = Some(|a, b| a.cmp(b));
+        assert_eq!(registry.view(i), None);
     }
 }

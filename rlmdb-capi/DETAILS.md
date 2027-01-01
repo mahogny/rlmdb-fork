@@ -1251,7 +1251,9 @@ at a time. They can be handed from one thread to the next, or used with
 the program's own lock around the calls. Calls at the same moment are
 not supported (see
 [Undefined behaviour that remains](#undefined-behaviour-that-remains)).
-`MDB_NOTLS` is accepted. This is a superset of C.
+This is a superset of C. `MDB_NOTLS` only decides whether the process keeps
+the reader slot of an ended transaction for the next one. It does so without
+the flag, as C does for each thread.
 
 <a id="diff-second-write-txn"></a>
 #### A second write transaction on one thread

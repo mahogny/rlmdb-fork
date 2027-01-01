@@ -69,7 +69,6 @@
 //! would for a slot in the lock file.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 
 use crate::cmp::{CmpFn, Comparator};
 use crate::consts::*;
@@ -79,12 +78,12 @@ use crate::core::dirty::{DirtyPages, Layer, PageSlot, SpillSet};
 use crate::core::env::{pick_index, Environment, Pick, WriterMutex};
 use crate::core::reader::{LocalSlot, LockRegion, ReaderTable};
 use crate::core::registry::{LocalShared, NO_OWNER};
+use crate::core::spread::MapShare;
 use crate::core::Stat;
 use crate::error::{Error, MdbError, Result};
 use crate::flags::DatabaseFlags;
 use crate::format::meta::Meta;
 use crate::format::{Layout, PageRef};
-use crate::os::DataMap;
 
 /// Capacity of the page stacks of the temporary cursors of
 /// [`Transaction::get`] (`mdb_get`). See [`TxnCore::get`].
@@ -176,7 +175,7 @@ pub(crate) struct TxnCore<'env> {
     /// The data map current when the transaction began. Kept alive by the
     /// transaction so that [`Environment::set_map_size`] cannot invalidate
     /// the slices it hands out.
-    pub(crate) map: Arc<DataMap>,
+    pub(crate) map: MapShare,
     /// `mt_txnid`.
     pub(crate) txnid: u64,
     /// `mt_next_pgno`: the first page that is not in this snapshot. In a
@@ -1185,7 +1184,7 @@ mod tests {
             let e = env.begin_ro_txn().unwrap_err();
             assert!(is_corrupted(&e), "no_lock {no_lock}: {e}");
             assert_eq!(env.in_memory_readers().unwrap_or(0), 0);
-            assert!(env.reader_list().unwrap().is_empty());
+            assert!(env.reader_list().unwrap().iter().all(|r| r.txnid.is_none()));
         }
     }
 

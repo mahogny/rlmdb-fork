@@ -88,8 +88,10 @@ fn rust_creates_environment_c_uses_it() {
     assert_eq!(walk_forward(&txn3, Dbi::MAIN), expected);
     drop(txn3);
     verify_db(&env, Dbi::MAIN, &expected);
-    // Our slots are gone from C's view after the txns end.
-    assert_eq!(parse_readers(&c.stat_text(&path, &["-r"])), vec![]);
+    // For C, our slots pin nothing after the txns end. The
+    // thread keeps one of them.
+    let kept = parse_readers(&c.stat_text(&path, &["-r"]));
+    assert_eq!(kept, vec![(me(), None)]);
 }
 
 #[test]
@@ -153,7 +155,11 @@ fn c_creates_environment_rust_attaches() {
     assert_eq!(walk_forward(&txn2, db), vec![pair(b"k1", b"v1")]);
     drop((txn, txn2));
     holder.quit();
-    assert!(env.reader_list().unwrap().is_empty());
+    let kept = env.reader_list().unwrap();
+    assert!(
+        kept.iter().all(|r| r.pid == me() && r.txnid.is_none()),
+        "{kept:?}"
+    );
     // With the snapshots released, mtest2's full run on the same files.
     c.run("mtest2", &[], Some(dir.path()));
     let txn3 = env.begin_ro_txn().unwrap();

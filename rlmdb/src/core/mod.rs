@@ -110,6 +110,7 @@ pub mod ro_cursor;
 mod rollback;
 mod spill;
 mod split;
+mod spread;
 pub mod txn;
 pub mod txn_rw;
 pub(crate) mod wcursor;

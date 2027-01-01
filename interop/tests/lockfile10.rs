@@ -372,7 +372,12 @@ fn rust_attaches_to_c10_lock_file() {
     assert!(rust.reader_list().unwrap().iter().all(|r| r.pid != c_pid));
     assert_dead_c_reader_cleared(&env, rust);
     drop(txn);
-    assert_eq!(c_readers(&env), []);
+    // We keep our slots, and C sees that they pin nothing.
+    let kept = c_readers(&env);
+    assert!(
+        kept.iter().all(|r| r.pid == me && r.txnid.is_none()),
+        "{kept:?}"
+    );
 }
 
 /// C 1.0 attaches to a version 2 table that rlmdb created.
@@ -436,7 +441,7 @@ fn c10_attaches_to_rust_lock_file() {
         .reader_list()
         .unwrap()
         .iter()
-        .all(|r| r.txnid == Some(last)));
+        .all(|r| r.txnid == Some(last) || (r.pid == me && r.txnid.is_none())));
 
     // A version 1 opener (C 0.9) is refused while we hold the file.
     let out = tool(bins::mdb_stat(), &env, &["-e"]);

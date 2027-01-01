@@ -739,11 +739,21 @@ are three refusals, where C would corrupt data:
 C without `MDB_NOTLS` ties a read transaction to its thread. A thread has one
 at a time, and its reader slot is in thread-local storage.
 
-The Rust library always behaves like `MDB_NOTLS`:
+The Rust library allows what `MDB_NOTLS` allows, with and without the flag:
 
-* A reader slot belongs to a transaction.
+* A reader slot belongs to a transaction while it is active.
 * A thread may hold any number of read transactions.
 * A read transaction may move between threads (`RoTxn: Send`).
+
+The flag decides what happens to the slot when the transaction ends, as in C:
+
+* Without `MDB_NOTLS` the process keeps the slot for its next read
+  transaction. That makes short read transactions much faster. The slot still
+  counts as in use for other processes, and `mdb_reader_list` shows it
+  without a transaction. A process keeps at most 32 slots, and never more
+  than it had read transactions at one time. Closing the environment frees
+  them. In C each thread keeps one until the thread ends.
+* With `MDB_NOTLS` the slot is free at once.
 
 The lock file does not record the choice, and slots are used the same way. So
 C peers in either mode are unaffected.

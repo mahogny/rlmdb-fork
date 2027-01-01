@@ -73,6 +73,18 @@
 //! mutex. It follows the careful publication order of `mdb_txn_renew0`
 //! (line 2758): reset the slot, publish it in `mti_numreaders`, then
 //! claim it by writing our pid.
+//!
+//! **Kept slots.** The reader mutex is shared by all threads and processes,
+//! so taking it for every read transaction is slow. C avoids that: without
+//! `MDB_NOTLS`, each thread keeps its slot when a transaction ends, and uses
+//! it again. Here the process keeps such slots for any of its threads
+//! (`KeptSlots`). A slot is taken out while a transaction owns it, so a
+//! thread can still have several transactions.
+//!
+//! In the lock file a kept slot looks like an idle one of C: our pid, and a
+//! txnid of `!0`, which pins nothing. The process never keeps more slots
+//! than it had read transactions at one time. Closing the environment gives
+//! them back. With `MDB_NOTLS` no slot is kept, as in C.
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -82,6 +94,7 @@ use std::time::Duration;
 
 use crate::consts::MDB_MAGIC;
 use crate::core::registry::{LocalShared, Registration};
+use crate::core::spread::{my_place, places, Padded, PLACES};
 use crate::error::{Error, MdbError, Result};
 use crate::format::lockfile::{
     LockLayout, LockObjects, READER_PID, READER_TID, READER_TID_SIZE, READER_TXNID, TXNINFO_FORMAT,
@@ -157,12 +170,48 @@ impl ReaderTable {
 /// after finding the shared locks removed, before it gives up.
 const REMOVED_RETRIES: u32 = 100;
 
+/// How often [`LockRegion::wait_for_kept_slot`] looks for a slot.
+const KEPT_SLOT_RETRIES: u32 = 100;
+
 /// One pass of [`LockRegion::open`].
 enum Attempt {
     /// Done: the region, or `None` without a lock file.
     Done(Option<LockRegion>),
     /// The lock file names shared locks that no longer exist: probe again.
     LocksRemoved,
+}
+
+/// Reader slots of the lock file that this process keeps for its next read
+/// transactions, see "Kept slots" in the module documentation.
+#[derive(Debug, Default)]
+struct KeptSlots {
+    /// The index of a slot plus 1, or 0 for an empty place.
+    places: [Padded<AtomicU32>; PLACES],
+}
+
+impl KeptSlots {
+    /// Takes a slot out. Prefers the one that the calling thread put in.
+    fn take(&self) -> Option<usize> {
+        places().find_map(|p| {
+            let place = &self.places[p].0;
+            // Look first, because a swap takes the cache line from others.
+            if place.load(Ordering::Relaxed) == 0 {
+                return None;
+            }
+            // Pairs with the release in `put`. So what the last owner wrote
+            // to the slot comes before what we write.
+            let i = place.swap(0, Ordering::Acquire);
+            (i != 0).then(|| i as usize - 1)
+        })
+    }
+
+    /// Keeps slot `i`. Returns `false` if the place of the thread is taken.
+    fn put(&self, i: usize) -> bool {
+        self.places[my_place()]
+            .0
+            .compare_exchange(0, i as u32 + 1, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+    }
 }
 
 /// The open lock file: its mapping, the shared mutexes and our
@@ -196,6 +245,9 @@ pub(crate) struct LockRegion {
     writer_held: AtomicBool,
     /// The thread that holds it ([`os::kernel_thread_id`]).
     writer_thread: AtomicU64,
+    /// The slots kept for the next read transactions. `None` with
+    /// `MDB_NOTLS`.
+    kept: Option<Box<KeptSlots>>,
 }
 
 impl LockRegion {
@@ -411,6 +463,7 @@ impl LockRegion {
             close_readers: AtomicU32::new(0),
             writer_held: AtomicBool::new(false),
             writer_thread: AtomicU64::new(0),
+            kept: None,
         })))
     }
 
@@ -662,11 +715,21 @@ impl LockRegion {
 
     // --- reader slots -------------------------------------------------------
 
+    /// Makes the process keep the slots of ended read transactions, see "Kept
+    /// slots" in the module documentation. For an environment that is being
+    /// opened without `MDB_NOTLS`.
+    pub(crate) fn keep_slots(&mut self) {
+        self.kept = Some(Box::default());
+    }
+
     /// Claims a free reader slot for this process, as `mdb_txn_renew0` does
     /// for a read transaction without a slot. Returns the slot index. The
     /// txnid of the slot is `!0`, which means owned but not in a
     /// transaction.
     pub(crate) fn acquire_slot(&self) -> Result<usize> {
+        if let Some(i) = self.take_kept_slot() {
+            return Ok(i);
+        }
         {
             let mut live = self.live_reader.lock().unwrap_or_else(|e| e.into_inner());
             if !*live {
@@ -681,7 +744,7 @@ impl LockRegion {
         let i = (0..nr).find(|&i| self.slot_pid(i) == 0).unwrap_or(nr);
         if i >= self.max_readers as usize {
             drop(guard);
-            return Err(MdbError::ReadersFull.into());
+            return self.wait_for_kept_slot();
         }
         // Claim the slot carefully, since other code uses the table without
         // the mutex: first reset it, next publish it in mti_numreaders.
@@ -698,6 +761,39 @@ impl LockRegion {
         self.set_slot_pid(i, self.pid);
         drop(guard);
         Ok(i)
+    }
+
+    /// The reader table is full, but one of our slots may be idle. Then a
+    /// read transaction of another thread has just ended or is about to
+    /// begin. Its slot can have moved to a place that
+    /// [`LockRegion::take_kept_slot`] had looked at already, so look again.
+    ///
+    /// A slot is also idle while its transaction is reset. That can last, so
+    /// this gives up after a while.
+    fn wait_for_kept_slot(&self) -> Result<usize> {
+        for _ in 0..KEPT_SLOT_RETRIES {
+            if let Some(i) = self.take_kept_slot() {
+                return Ok(i);
+            }
+            if !(0..self.num_readers()).any(|i| self.slot_is_idle_and_ours(i)) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        Err(MdbError::ReadersFull.into())
+    }
+
+    /// Takes a kept slot for a new read transaction, if there is one.
+    ///
+    /// A slot that is no longer ours is forgotten. C fails with
+    /// `MDB_BAD_RSLOT` then.
+    fn take_kept_slot(&self) -> Option<usize> {
+        let i = self.kept.as_ref()?.take()?;
+        if !self.slot_is_idle_and_ours(i) {
+            return None;
+        }
+        self.set_slot_tid(i, os::thread_id());
+        Some(i)
     }
 
     /// `true` if slot `i` is still ours and idle, that is,
@@ -731,7 +827,9 @@ impl LockRegion {
     /// Releases slot `i` (`mdb_txn_end` with `MDB_END_SLOT`).
     pub(crate) fn release_slot(&self, i: usize) {
         self.set_slot_txnid(i, !0);
-        self.set_slot_pid(i, 0);
+        if !self.kept.as_ref().is_some_and(|k| k.put(i)) {
+            self.set_slot_pid(i, 0);
+        }
     }
 
     /// `mdb_find_oldest`: the oldest snapshot still in use by any reader, or
@@ -927,28 +1025,65 @@ const IDLE: u64 = !0;
 /// the entry, as in a slot of the lock file.
 ///
 /// Owning, publishing, resetting and releasing are atomic operations on
-/// the entry. The mutex only guards the list. Claiming an entry and
-/// [`LocalReaders::find_oldest`] walk the list.
+/// the entry. The mutex only guards the list. Claiming an entry of the list
+/// and [`LocalReaders::find_oldest`] walk it.
 ///
 /// Unlike the table of the lock file, this table has no fixed size. C has
 /// no limit on read transactions without a lock file either (no
 /// `MDB_READERS_FULL`).
 #[derive(Debug, Default)]
 pub(crate) struct LocalReaders {
-    /// Every entry ever claimed. Released ones are reused.
+    /// The entries that a thread tries first, without the mutex. Each thread
+    /// has a place of its own ([`my_place`]).
+    quick: [Arc<LocalEntry>; PLACES],
+    /// Every other entry ever claimed. Released ones are reused.
     entries: Mutex<Vec<Arc<LocalEntry>>>,
 }
 
 /// One entry of [`LocalReaders`]. It is an `MDB_reader` without pid and
 /// thread.
 #[derive(Debug)]
+#[repr(align(128))]
 struct LocalEntry {
     /// The snapshot its owner reads (`mr_txnid`), or [`IDLE`].
     txnid: AtomicU64,
-    /// `true` while a transaction owns it (`mr_pid != 0`).
-    owned: AtomicBool,
-    /// The handle of that transaction (`Environment::id`).
-    env: AtomicU64,
+    /// The handle of the transaction that owns it (`Environment::id`), or
+    /// [`FREE`]. This is C's `mr_pid`.
+    owner: AtomicU64,
+}
+
+/// The owner of an entry that nobody owns. No handle has this id.
+const FREE: u64 = 0;
+
+/// The owner of an entry whose transaction was leaked, after the close of
+/// its handle. No handle has this id.
+const ABANDONED: u64 = u64::MAX;
+
+impl Default for LocalEntry {
+    fn default() -> LocalEntry {
+        LocalEntry {
+            txnid: AtomicU64::new(IDLE),
+            owner: AtomicU64::new(FREE),
+        }
+    }
+}
+
+impl LocalEntry {
+    /// Claims the entry for `owner` if it is free.
+    fn claim(&self, owner: u64) -> bool {
+        // The load pairs with the release in `release`. So the last store of
+        // the previous owner, `IDLE`, comes before ours.
+        self.owner.load(Ordering::Relaxed) == FREE
+            && self
+                .owner
+                .compare_exchange(FREE, owner, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+    }
+
+    /// Gives the entry back.
+    fn release(&self) {
+        self.owner.store(FREE, Ordering::Release);
+    }
 }
 
 /// A read transaction's entry in [`LocalReaders`]. Dropping it releases the
@@ -958,7 +1093,12 @@ pub(crate) struct LocalSlot(Arc<LocalEntry>);
 
 /// A [`LocalReaders`] that is locked while no entry is owned
 /// ([`LocalReaders::lock_if_unowned`]). It unlocks on drop.
-pub(crate) struct LocalReadersGuard<'a>(#[allow(dead_code)] MutexGuard<'a, Vec<Arc<LocalEntry>>>);
+pub(crate) struct LocalReadersGuard<'a> {
+    /// The quick entries, all claimed by the guard. Nobody can claim one, so
+    /// every new transaction waits for the mutex. They are released first.
+    _quick: Vec<LocalSlot>,
+    _list: MutexGuard<'a, Vec<Arc<LocalEntry>>>,
+}
 
 impl LocalReaders {
     /// Claims an entry for a read transaction. A released entry is reused
@@ -966,38 +1106,41 @@ impl LocalReaders {
     /// the entry is [`IDLE`]. `env` is the handle of the transaction
     /// (`Environment::id`).
     pub(crate) fn acquire(&self, env: u64) -> LocalSlot {
+        let quick = &self.quick[my_place()];
+        if quick.claim(env) {
+            return LocalSlot(Arc::clone(quick));
+        }
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        // Entries are only claimed under the mutex, so a free one stays
-        // free until we take it. The acquire load pairs with the release
-        // in `LocalSlot::drop`. So the last store of the previous owner,
-        // `IDLE`, comes before ours.
-        let entry = match entries.iter().find(|e| !e.owned.load(Ordering::Acquire)) {
-            Some(e) => Arc::clone(e),
-            None => {
-                let e = Arc::new(LocalEntry {
-                    txnid: AtomicU64::new(IDLE),
-                    owned: AtomicBool::new(false),
-                    env: AtomicU64::new(env),
-                });
-                entries.push(Arc::clone(&e));
-                e
-            }
-        };
-        entry.env.store(env, Ordering::Relaxed);
-        entry.owned.store(true, Ordering::Relaxed);
-        LocalSlot(entry)
+        if let Some(e) = entries.iter().find(|e| e.claim(env)) {
+            return LocalSlot(Arc::clone(e));
+        }
+        let e = Arc::new(LocalEntry::default());
+        e.claim(env);
+        entries.push(Arc::clone(&e));
+        LocalSlot(e)
     }
 
     /// For the close of the handle `env`: gives up the entries of its read
     /// transactions that were leaked with `mem::forget`. They would pin
     /// their snapshots as long as another handle of the file is open.
     ///
-    /// The entries leave the list and are not reused. So nothing breaks if
-    /// such a transaction is dropped after all.
+    /// The entries are not reused, unless such a transaction is dropped after
+    /// all.
     pub(crate) fn abandon(&self, env: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries
-            .retain(|e| !e.owned.load(Ordering::Acquire) || e.env.load(Ordering::Relaxed) != env);
+        entries.retain(|e| e.owner.load(Ordering::Acquire) != env);
+        // No transaction of the handle can begin or end any more.
+        for e in &self.quick {
+            if e.owner.load(Ordering::Acquire) == env {
+                e.txnid.store(IDLE, Ordering::SeqCst);
+                e.owner.store(ABANDONED, Ordering::Release);
+            }
+        }
+    }
+
+    /// The quick entries and those of the locked list.
+    fn all<'a>(&'a self, list: &'a [Arc<LocalEntry>]) -> impl Iterator<Item = &'a LocalEntry> {
+        self.quick.iter().chain(list).map(|e| &**e)
     }
 
     /// `mdb_find_oldest` over the readers of this process: returns the
@@ -1009,8 +1152,7 @@ impl LocalReaders {
         // publication we miss sees the committed txnid move when it checks
         // it again, and retries (`RoTxn::take_snapshot`).
         fence(Ordering::SeqCst);
-        entries
-            .iter()
+        self.all(&entries)
             .map(|e| e.txnid.load(Ordering::SeqCst))
             .fold(txnid.wrapping_sub(1), u64::min)
     }
@@ -1020,9 +1162,10 @@ impl LocalReaders {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // As in `find_oldest`.
         fence(Ordering::SeqCst);
-        entries
-            .iter()
-            .any(|e| e.txnid.load(Ordering::SeqCst) == txnid)
+        let pinned = self
+            .all(&entries)
+            .any(|e| e.txnid.load(Ordering::SeqCst) == txnid);
+        pinned
     }
 
     /// Locks the table if no read transaction owns an entry. Returns
@@ -1036,16 +1179,30 @@ impl LocalReaders {
     /// load (`core::incr`).
     pub(crate) fn lock_if_unowned(&self) -> Option<LocalReadersGuard<'_>> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        // Pairs with the release in `LocalSlot::drop`.
-        let owned = entries.iter().any(|e| e.owned.load(Ordering::Acquire));
-        (!owned).then_some(LocalReadersGuard(entries))
+        // Claim every quick entry. If one has an owner, the drop of `quick`
+        // gives the others back.
+        let mut quick = Vec::with_capacity(PLACES);
+        for e in &self.quick {
+            if e.claim(ABANDONED) {
+                quick.push(LocalSlot(Arc::clone(e)));
+            } else if e.owner.load(Ordering::Acquire) != ABANDONED {
+                return None;
+            }
+        }
+        // Pairs with the release in `LocalEntry::release`.
+        let owned = entries
+            .iter()
+            .any(|e| e.owner.load(Ordering::Acquire) != FREE);
+        (!owned).then_some(LocalReadersGuard {
+            _quick: quick,
+            _list: entries,
+        })
     }
 
     /// The number of entries that pin a snapshot.
     pub(crate) fn active(&self) -> usize {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries
-            .iter()
+        self.all(&entries)
             .filter(|e| e.txnid.load(Ordering::SeqCst) != IDLE)
             .count()
     }
@@ -1073,7 +1230,7 @@ impl Drop for LocalSlot {
     /// `MDB_END_SLOT`).
     fn drop(&mut self) {
         self.0.txnid.store(IDLE, Ordering::SeqCst);
-        self.0.owned.store(false, Ordering::Release);
+        self.0.release();
     }
 }
 
@@ -1559,12 +1716,95 @@ mod tests {
         env.readers().find_oldest(next)
     }
 
-    /// Entries of the in-memory table (claimed or not).
+    /// Entries in the list of the in-memory table (claimed or not). The
+    /// quick entries do not count.
     fn local_entries(env: &Environment) -> usize {
         match env.readers() {
             ReaderTable::Local(local) => local.readers.entries.lock().unwrap().len(),
             ReaderTable::Shared(_) => panic!("environment has a lock file"),
         }
+    }
+
+    /// The reader slots in use, as `(pid, pins a snapshot)`.
+    fn slots(env: &Environment) -> Vec<(i32, bool)> {
+        let list = env.reader_list().unwrap();
+        list.iter().map(|r| (r.pid, r.txnid.is_some())).collect()
+    }
+
+    /// The process keeps the slot of an ended read transaction, and uses it
+    /// for the next one on any thread. With `NO_TLS` it gives the slot back.
+    #[test]
+    fn ended_readers_leave_a_slot_to_the_next_one() {
+        let pid = os::getpid();
+        for no_tls in [false, true] {
+            let flags = if no_tls {
+                EnvironmentFlags::NO_TLS
+            } else {
+                EnvironmentFlags::empty()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let env = Environment::builder()
+                .max_readers(3)
+                .flags(flags)
+                .open(dir.path())
+                .unwrap();
+            let kept = if no_tls { vec![] } else { vec![(pid, false)] };
+            for _ in 0..10 {
+                let t = env.begin_ro_txn().unwrap();
+                assert_eq!(slots(&env), [(pid, true)]);
+                drop(t);
+                assert_eq!(slots(&env), kept);
+                std::thread::scope(|s| {
+                    s.spawn(|| drop(env.begin_ro_txn().unwrap()));
+                });
+                assert_eq!(slots(&env), kept);
+            }
+            // Kept slots do not count against the limit of this process.
+            for _ in 0..10 {
+                let all: Vec<_> = (0..3).map(|_| env.begin_ro_txn().unwrap()).collect();
+                assert_eq!(slots(&env), [(pid, true); 3]);
+                let e = env.begin_ro_txn().unwrap_err();
+                assert!(matches!(e, Error::Mdb(MdbError::ReadersFull)));
+                drop(all);
+            }
+        }
+    }
+
+    /// As many threads as there are slots begin and end read transactions.
+    /// None ever finds the table full.
+    #[test]
+    fn kept_slots_never_fill_the_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Environment::builder()
+            .max_readers(4)
+            .open(dir.path())
+            .unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..5000 {
+                        env.begin_ro_txn().unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    /// A kept slot that is not ours any more is not used.
+    #[test]
+    fn a_kept_slot_that_was_taken_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Environment::builder().open(dir.path()).unwrap();
+        drop(env.begin_ro_txn().unwrap());
+        let ReaderTable::Shared(lock) = env.readers() else {
+            panic!("no lock file");
+        };
+        let other = os::getpid() + 1;
+        lock.set_slot_pid(0, other);
+        let t = env.begin_ro_txn().unwrap();
+        assert_eq!(t.reader_slot(), Some(1));
+        assert_eq!(slots(&env)[0], (other, false));
+        lock.set_slot_pid(0, 0);
     }
 
     #[test]
@@ -1612,14 +1852,15 @@ mod tests {
         drop(env.begin_ro_txn().unwrap().reset());
         assert_eq!(env.in_memory_readers(), Some(0));
         assert_eq!(oldest(&env, next), next - 1);
-        // Released entries are reused.
-        assert_eq!(local_entries(&env), 2);
+        // Released entries are reused. One of the two transactions had the
+        // quick entry of the thread.
+        assert_eq!(local_entries(&env), 1);
         for _ in 0..10 {
             let t = env.begin_ro_txn().unwrap();
             let u = env.begin_ro_txn().unwrap();
             drop((t, u));
         }
-        assert_eq!(local_entries(&env), 2);
+        assert_eq!(local_entries(&env), 1);
         // No limit, as in C without a lock file (no MDB_READERS_FULL).
         let many: Vec<_> = (0..300).map(|_| env.begin_ro_txn().unwrap()).collect();
         assert_eq!(env.in_memory_readers(), Some(300));

@@ -167,7 +167,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::{Arc, MutexGuard, RwLockWriteGuard};
+use std::sync::MutexGuard;
 
 use crate::consts::NUM_METAS;
 use crate::core::copy::{hide_newer_meta, read_exact_at, AlignedBuf};
@@ -175,6 +175,7 @@ use crate::core::env::{Environment, WriterState};
 use crate::core::reader::{LocalReadersGuard, LockRegion};
 use crate::core::registry::{LocalWriter, NO_OWNER};
 use crate::core::rollback::holds_snapshot;
+use crate::core::spread::MapGuard;
 use crate::core::txn::Transaction;
 use crate::error::{Error, MdbError, Result};
 use crate::format::layout::{Format, Layout, META_TXNID, V10};
@@ -620,7 +621,7 @@ struct Exclusive<'e> {
     _local_readers: Option<LocalReadersGuard<'e>>,
     /// The map of this handle, held so that none of its transactions
     /// begins.
-    map: RwLockWriteGuard<'e, Arc<DataMap>>,
+    map: MapGuard<'e>,
     /// The writer lock that every process takes. Without a lock file, it
     /// is the one that every handle of the file in this process takes.
     _writer: SharedWriter<'e>,

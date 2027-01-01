@@ -27,7 +27,7 @@ pub const MDB_NOMETASYNC: u32 = 0x40000;
 pub const MDB_WRITEMAP: u32 = 0x80000;
 /// `MDB_MAPASYNC`: asynchronous msync with `MDB_WRITEMAP`.
 pub const MDB_MAPASYNC: u32 = 0x100000;
-/// `MDB_NOTLS`: reader slots are tied to transactions, not threads.
+/// `MDB_NOTLS`: the slot of an ended read transaction is not kept.
 pub const MDB_NOTLS: u32 = 0x200000;
 /// `MDB_NOLOCK`: do not use the lock file at all.
 pub const MDB_NOLOCK: u32 = 0x400000;

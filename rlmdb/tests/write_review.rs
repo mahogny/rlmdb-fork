@@ -1712,11 +1712,13 @@ fn a_panic_inside_a_destructor_fails_the_transaction() {
 /// the database is gone after the commit, or it is whole.
 #[test]
 fn a_handle_closed_during_its_drop() {
+    // Three copies must fit in the map, with 4 KiB pages too.
+    const ENTRIES: u32 = 10_000;
     // Spread the closes over the time that the drop takes.
     let drop_time = {
         let dir = common::tempdir();
         let env = env(dir.path());
-        let db = fill_db(&env, "a", 20_000, 1);
+        let db = fill_db(&env, "a", ENTRIES, 1);
         let mut txn = env.begin_rw_txn().unwrap();
         let start = std::time::Instant::now();
         txn.drop_db(db).unwrap();
@@ -1725,7 +1727,7 @@ fn a_handle_closed_during_its_drop() {
     for round in 0..60u32 {
         let dir = common::tempdir();
         let env = env(dir.path());
-        let db = fill_db(&env, "a", 20_000, 1);
+        let db = fill_db(&env, "a", ENTRIES, 1);
         let start = std::sync::Barrier::new(2);
         let mut txn = env.begin_rw_txn().unwrap();
         let dropped = std::thread::scope(|s| {
@@ -1749,9 +1751,9 @@ fn a_handle_closed_during_its_drop() {
             continue;
         }
         // The pages of "a" are free if the drop was half done.
-        fill_db(&env, "b", 20_000, 2);
-        fill_db(&env, "b", 20_000, 3);
-        check_db(&env, "a", 20_000, 1);
+        fill_db(&env, "b", ENTRIES, 2);
+        fill_db(&env, "b", ENTRIES, 3);
+        check_db(&env, "a", ENTRIES, 1);
     }
 }
 

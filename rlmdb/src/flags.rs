@@ -72,8 +72,13 @@ bitflags::bitflags! {
         /// [`Environment::sync`](crate::Environment::sync) that do not
         /// force. Without `WRITE_MAP` the flag has no effect.
         const MAP_ASYNC = MDB_MAPASYNC;
-        /// `MDB_NOTLS`. Accepted. This implementation always behaves this
-        /// way: a reader slot belongs to a transaction, not to a thread.
+        /// `MDB_NOTLS`: gives the reader slot of a read transaction back to
+        /// all processes when the transaction ends. Without the flag, this
+        /// process keeps the slot for its next read transaction, which is
+        /// faster.
+        ///
+        /// Read transactions are never tied to a thread, also without the
+        /// flag.
         const NO_TLS = MDB_NOTLS;
         /// `MDB_NOLOCK`: no lock file and no cross-process locking, as in
         /// C. That means no shared mutexes or semaphores and no `fcntl`

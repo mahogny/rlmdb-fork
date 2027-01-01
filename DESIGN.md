@@ -613,9 +613,10 @@ Footgun rules: `put`/`del` take `&mut self` so no `&[u8]` borrowed from a
 write txn can be alive across a mutation; a `Dbi` is `Copy` and borrows
 nothing (mirrors C; using a dropped/closed handle returns `BadDbi`); a nested
 txn borrows the parent mutably; read transactions are not bound to a thread
-(we always behave like `MDB_NOTLS` internally, which is compatible with any C
-peer because `MDB_NOTLS` is a per-process behaviour the lock file does not
-record); `Drop` aborts. No panics on corrupt input: a bad page/offset yields
+(a slot belongs to a transaction, as with `MDB_NOTLS`, which is compatible with
+any C peer because `MDB_NOTLS` is a per-process behaviour the lock file does not
+record; without the flag the process keeps the slots of ended transactions for
+the next ones); `Drop` aborts. No panics on corrupt input: a bad page/offset yields
 `Corrupted` or `PageNotFound`, never an index-out-of-bounds panic.
 
 ### Error codes

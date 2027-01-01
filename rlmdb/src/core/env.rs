@@ -130,7 +130,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use crate::cmp::CmpFn;
 use crate::consts::*;
@@ -139,6 +139,7 @@ use crate::core::freelist::next_txnid_key;
 use crate::core::reader::{LockRegion, ReaderInfo, ReaderTable};
 use crate::core::registry::{LocalShared, Registration, NO_OWNER};
 use crate::core::rollback::holds_snapshot;
+use crate::core::spread::{MapCell, MapGuard, MapShare};
 use crate::core::txn::{RoTxn, Transaction};
 use crate::core::txn_rw::{RwTxn, SpareTxn};
 use crate::core::{Info, Stat};
@@ -429,7 +430,7 @@ pub struct Environment {
     /// The current data map. Transactions keep an `Arc` of the map that was
     /// current when they began, so [`Environment::set_map_size`] can install
     /// a new map without invalidating slices held by live transactions.
-    map: RwLock<Arc<DataMap>>,
+    map: MapCell,
     meta_file: Option<File>,
     data_file: File,
     /// The lock file's reader table, or without a lock file the in-memory
@@ -730,6 +731,10 @@ impl Environment {
             )?;
         }
 
+        if let Some(lock) = lock.as_mut().filter(|_| flags & MDB_NOTLS == 0) {
+            lock.keep_slots();
+        }
+
         // mdb_env_open2
         let pick = if prev { Pick::Previous } else { Pick::Newest };
         let mut header = read_header(&data_file, layout, pick);
@@ -848,7 +853,7 @@ impl Environment {
             }
         };
         let env = Environment {
-            map: RwLock::new(Arc::new(map)),
+            map: MapCell::new(map),
             meta_file,
             data_file,
             readers,
@@ -898,10 +903,8 @@ impl Environment {
     /// whether the copy is consistent, see the begin of `RoTxn`.
     pub(crate) fn read_meta(&self, i: usize) -> Result<Meta> {
         let mut buf = [0u8; META_SIZE];
-        if !self
-            .data_map()
-            .read_volatile(i * self.page_size + self.layout.meta_offset(), &mut buf)
-        {
+        let off = i * self.page_size + self.layout.meta_offset();
+        if !self.map.with(|map| map.read_volatile(off, &mut buf)) {
             return Err(MdbError::Corrupted.into());
         }
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -921,7 +924,7 @@ impl Environment {
     pub(crate) fn meta_ids(&self, i: usize) -> Option<(u64, u64)> {
         let mut buf = [0u8; 16];
         let off = i * self.page_size + self.layout.meta_offset() + META_LAST_PGNO;
-        if !self.data_map().read_volatile(off, &mut buf) {
+        if !self.map.with(|map| map.read_volatile(off, &mut buf)) {
             return None;
         }
         Some((get_u64(&buf, 0)?, get_u64(&buf, 8)?))
@@ -1059,8 +1062,8 @@ impl Environment {
 
     /// The current data map. A transaction keeps the `Arc` it got at
     /// begin for its whole life.
-    pub(crate) fn data_map(&self) -> Arc<DataMap> {
-        Arc::clone(&self.map.read().unwrap_or_else(|e| e.into_inner()))
+    pub(crate) fn data_map(&self) -> MapShare {
+        self.map.share()
     }
 
     /// `MDB_Invalidate`: drops the copy that the map has of `len` bytes at
@@ -1086,12 +1089,12 @@ impl Environment {
     ///
     /// Read transactions keep the map they use, as with
     /// [`Environment::set_map_size`].
-    pub(crate) fn renew_short_map(&self, old: &Arc<DataMap>) -> Result<Option<Arc<DataMap>>> {
+    pub(crate) fn renew_short_map(&self, old: &DataMap) -> Result<Option<MapShare>> {
         let size = self.map_size.load(Ordering::SeqCst);
         if old.len() >= size {
             return Ok(None);
         }
-        let mut current = self.map.write().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.map.lock();
         let file_size = self.data_file.metadata()?.len();
         if current.len() < size && file_size > current.len() as u64 {
             let random = self.raw_flags() & MDB_NORDAHEAD != 0;
@@ -1103,9 +1106,9 @@ impl Environment {
                 self.write_map(),
             )?
             .with_meta_pages(NUM_METAS * self.page_size);
-            *current = Arc::new(map);
+            current.replace(map);
         }
-        Ok(Some(Arc::clone(&current)))
+        Ok(Some(current.share()))
     }
 
     /// The lock file's table, `None` without a lock file.
@@ -1284,8 +1287,8 @@ impl Environment {
     ///   and everything built on it wait.
     ///
     /// The holder must not call those itself.
-    pub(crate) fn lock_map(&self) -> RwLockWriteGuard<'_, Arc<DataMap>> {
-        self.map.write().unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn lock_map(&self) -> MapGuard<'_> {
+        self.map.lock()
     }
 
     // --- public API -------------------------------------------------------
@@ -1597,8 +1600,8 @@ impl Environment {
             self.write_map(),
         )?
         .with_meta_pages(NUM_METAS * self.page_size);
-        let mut current = self.map.write().unwrap_or_else(|e| e.into_inner());
-        *current = Arc::new(map);
+        let mut current = self.map.lock();
+        current.replace(map);
         self.map_size.store(size, Ordering::SeqCst);
         Ok(())
     }
