@@ -427,6 +427,10 @@ impl<'env> RwTxn<'env> {
                 (m.txnid, m)
             }
         };
+        // No transaction can follow the highest txnid. The next one would be 0,
+        // and its commit would be older than every other
+        // (KNOWN_C_BUGS.md row 110). Only a damaged file has it.
+        let txnid = last.checked_add(1).ok_or(MdbError::Corrupted)?;
         // The spare containers and page buffers of the environment belong
         // to the transaction until it ends.
         let mut spare = lock
@@ -435,7 +439,7 @@ impl<'env> RwTxn<'env> {
             .take()
             .unwrap_or_else(|| SpareTxn::new(env.page_size()));
         let mut core = TxnCore::new(env, std::mem::take(&mut spare.dbs));
-        if let Err(e) = core.set_snapshot(last.wrapping_add(1), &meta) {
+        if let Err(e) = core.set_snapshot(txnid, &meta) {
             spare.dbs = std::mem::take(core.dbs.get_mut());
             lock.state.spare = Some(spare);
             return Err(e);
@@ -1160,12 +1164,29 @@ impl<'env> RwTxn<'env> {
         let c = CRef::main(slot);
         let rc = self.put_at(c, key, data, flags);
         let loc = match rc {
-            Ok(_) if flags & MDB_RESERVE != 0 => self.data_loc(c).map(Some),
+            Ok(_) if flags & MDB_RESERVE != 0 => self.reserved(c, data.size).map(Some),
             Ok(_) => Ok(None),
             Err(e) => Err(e),
         };
         self.close_slot(slot);
         loc
+    }
+
+    /// Returns the room for `len` bytes that a put with `MDB_RESERVE` made
+    /// under cursor `c`.
+    ///
+    /// The program writes `len` bytes there, and through the C API nothing
+    /// stops it at the end of the room. So this checks that the size is right
+    /// and that all of the room is in a dirty page. Both can only be wrong in a
+    /// damaged file, and the transaction fails then.
+    fn reserved(&mut self, c: CRef, len: usize) -> Result<DataLoc> {
+        match self.data_loc(c) {
+            Ok(loc) if loc.len == len && self.loc_mut(loc).is_ok() => Ok(loc),
+            _ => {
+                self.w.flags |= TXN_ERROR;
+                Err(MdbError::Corrupted.into())
+            }
+        }
     }
 
     /// Returns the location of the data of the node under cursor `c`.
@@ -1420,7 +1441,7 @@ impl<'env> RwTxn<'env> {
         let slot = self.cursor_slot(id)?;
         check_reserve(self.db_of(CRef::main(slot)).flags, MDB_RESERVE)?;
         self.cursor_put_checked(slot, key, PutData::reserve(len), flags.bits() | MDB_RESERVE)?;
-        let loc = self.data_loc(CRef::main(slot))?;
+        let loc = self.reserved(CRef::main(slot), len)?;
         self.loc_mut(loc)
     }
 

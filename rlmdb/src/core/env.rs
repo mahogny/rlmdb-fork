@@ -2153,7 +2153,11 @@ mod tests {
             txn.commit().unwrap();
         }
         std::thread::scope(|s| {
-            s.spawn(|| std::mem::forget(env.begin_rw_txn().unwrap()));
+            // The join waits until the thread is gone. The end of the scope alone
+            // waits only for the closure, and the mutex has an owner until then.
+            s.spawn(|| std::mem::forget(env.begin_rw_txn().unwrap()))
+                .join()
+                .unwrap();
         });
         // What the process that died had not got to.
         env.lock_region().unwrap().set_txnid(1);

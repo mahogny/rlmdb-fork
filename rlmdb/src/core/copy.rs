@@ -627,7 +627,10 @@ impl<'o, W: Write> CopyWriter<'o, W> {
                 db.root = walked?;
                 let c = copy.get_or_insert_with(|| leaf.to_vec());
                 let range = page_ops::node_data_range(l, c, i).ok_or(MdbError::Corrupted)?;
-                db.write(c.get_mut(range).ok_or(MdbError::Corrupted)?);
+                // In a damaged page the nodes can overlap. The change to an
+                // earlier node can then have changed the size of this one.
+                let target = c.get_mut(range).filter(|t| t.len() == data.len());
+                db.write(target.ok_or(MdbError::Corrupted)?);
             }
         }
         Ok(copy)

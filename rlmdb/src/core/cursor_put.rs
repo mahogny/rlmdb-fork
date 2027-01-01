@@ -800,6 +800,11 @@ impl<'env> RwTxn<'env> {
             }
         } else {
             if first && self.top_page(mc)?.is_leaf2() {
+                if !self.cur(mc).is_sub() {
+                    // Only the duplicates of a key are on such pages. The data
+                    // would be lost (KNOWN_C_BUGS.md row 111).
+                    return Err(corrupted());
+                }
                 // There's only a key anyway, so this is a no-op.
                 let ksize = db.pad as usize;
                 if key.len() != ksize {
@@ -996,6 +1001,12 @@ impl<'env> RwTxn<'env> {
             let dpages = l.overflow_pages_for(item.size, ps);
             let (ovpages, mut dirty) = {
                 let omp = self.core.page(pg)?;
+                if !omp.is_overflow() {
+                    // A free-list record of a damaged file named the overflow
+                    // page. The copy of the leaf can be there now, and the
+                    // value would overwrite it.
+                    return Err(corrupted());
+                }
                 // 1.0 takes the run length from the `op_pages` of the
                 // node, and 0.9 from the page. In a sound file both are
                 // the same number.
@@ -1364,8 +1375,15 @@ impl<'env> RwTxn<'env> {
         let nodemax = self.core.env.node_max();
         let (is_leaf2, room) = {
             let p = self.top_page(mc)?;
+            if !p.is_leaf() {
+                return Err(corrupted());
+            }
             (p.is_leaf2(), p.size_left())
         };
+        if is_leaf2 && !self.cur(mc).is_sub() {
+            // See `put_item`.
+            return Err(corrupted());
+        }
         let nsize = if is_leaf2 {
             key.len()
         } else {

@@ -1667,7 +1667,10 @@ impl<'env> RwTxn<'env> {
         // A corrupt file can hand us the page we are copying: a free-DB
         // record naming a live page, or a root on the free list. C goes on
         // and later reuses the live page. We refuse.
-        if np == mp {
+        //
+        // The same holds for a page further down that the cursor is on. It
+        // would then take the copy for that page.
+        if np == mp || self.cur(mc).pg[..snum].contains(&np) {
             self.w.flags |= TXN_ERROR;
             return Err(corrupted());
         }

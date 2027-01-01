@@ -1421,6 +1421,16 @@ arrays are 32 and 64 KiB: half a page and a page.
 Larger data must not point into the transaction's pages (see
 [Undefined behaviour that remains](#undefined-behaviour-that-remains)).
 
+<a id="diff-short-write"></a>
+#### A short write of a single page or value
+
+When the disk fills up, a Unix system can write only a part of what it
+was given. C then fails with `EIO` in 0.9 and with `MDB_SHORT_WRITE` in 1.0.
+rlmdb does the same for a write of several pages. After a short write of
+a single page or a large value it goes on with the rest. It then fails
+with the error of the system, such as `ENOSPC`. This also lets a commit
+write values of more than 2 GiB, which the system takes in parts.
+
 ### Callbacks
 
 <a id="diff-cmp-calls-library"></a>

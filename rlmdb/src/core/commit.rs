@@ -70,7 +70,7 @@ use crate::core::txn_rw::{RwTxn, TXN_DIRTY, TXN_SPILLS};
 use crate::core::wcursor::CRef;
 use crate::error::{Error, MdbError, Result};
 use crate::flags::DatabaseFlags;
-use crate::format::layout::{Layout, META_MAPSIZE, META_SIZE};
+use crate::format::layout::{Format, Layout, META_MAPSIZE, META_SIZE};
 use crate::format::meta::Meta;
 use crate::format::node::F_SUBDATA;
 use crate::format::page::{P_DIRTY, P_KEEP, P_LOOSE, P_OVERFLOW};
@@ -266,7 +266,7 @@ impl<'env> RwTxn<'env> {
         for &(pgno, slot, size) in runs {
             let pos = pgno * ps as u64;
             if pos != next_pos || n == COMMIT_PAGES || wsize + size > MAX_WRITE {
-                write_batch(file, &batch[..n], wpos, wsize)?;
+                write_batch(file, &batch[..n], wpos, wsize, env.layout().format)?;
                 env.invalidate_map(wpos, wsize);
                 n = 0;
                 wpos = pos;
@@ -278,7 +278,7 @@ impl<'env> RwTxn<'env> {
             next_pos = pos + size as u64;
             wsize += size;
         }
-        write_batch(file, &batch[..n], wpos, wsize)?;
+        write_batch(file, &batch[..n], wpos, wsize, env.layout().format)?;
         env.invalidate_map(wpos, wsize);
         Ok(())
     }
@@ -957,15 +957,29 @@ fn prepare_page(l: &Layout, ps: usize, page: &mut [u8], flags: u16, txnid: u64) 
 }
 
 /// Writes one batch of contiguous pages at `pos`, with `pwritev`, or with
-/// `pwrite` for a single buffer. A short write is `EIO`, as in C.
-fn write_batch(file: &std::fs::File, bufs: &[&[u8]], pos: u64, size: usize) -> Result<()> {
+/// `pwrite` for a single buffer.
+///
+/// A short write of several buffers fails as in the C release of `format`: with
+/// `EIO` in 0.9, and with `MDB_SHORT_WRITE` in 1.0. A single buffer can be an
+/// overflow run of more than 2 GiB, which the system takes in parts. So its
+/// write goes on after a short one, and fails with the error of the system.
+fn write_batch(
+    file: &std::fs::File,
+    bufs: &[&[u8]],
+    pos: u64,
+    size: usize,
+    format: Format,
+) -> Result<()> {
     match bufs.len() {
         0 => Ok(()),
         1 => Ok(os::write_all_at(file, bufs[0], pos)?),
         _ => {
             let n = os::pwritev(file, bufs, pos)?;
             if n != size {
-                return Err(crate::error::Error::errno(libc::EIO));
+                return Err(match format {
+                    Format::V09 => crate::error::Error::errno(libc::EIO),
+                    Format::V10 => MdbError::ShortWrite.into(),
+                });
             }
             Ok(())
         }

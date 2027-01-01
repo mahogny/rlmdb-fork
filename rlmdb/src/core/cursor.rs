@@ -577,6 +577,11 @@ impl<'t, const N: usize> Cursor<'t, N> {
         if !mp.is_leaf2() {
             return Err(corrupted());
         }
+        if self.leaf2_ksize() == 0 {
+            // Items have at least one byte. An empty result would say that
+            // there was nothing to fetch.
+            return Err(corrupted());
+        }
         let data = mp.leaf2_keys(self.leaf2_ksize()).ok_or_else(corrupted)?;
         self.set_ki_top(mp.num_keys().saturating_sub(1));
         // The mark of an earlier delete is about the old position. C keeps

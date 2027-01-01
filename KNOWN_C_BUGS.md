@@ -140,6 +140,9 @@ leave the rest to the section.
 | [107](#row-107) | `mdb_env_write_meta` | A failed commit leaves a previous snapshot that never existed. | Puts the old page back. | None |
 | [108](#row-108) | `mdb_page_alloc`, `mdb_freelist_save` | A damaged free-list key 0 is read twice; live pages are reused. | `MDB_CORRUPTED` | None |
 | [109](#row-109) | `mdb_cursor_close` (1.0) | Closing a read cursor after its transaction ended reads freed memory. | Closes it. | None |
+| [110](#row-110) | `mdb_txn_renew0` | After the highest txnid, commits succeed and are lost. | `MDB_CORRUPTED` | None |
+| [111](#row-111) | `mdb_cursor_put` | A put into a damaged page of a plain database loses the data. | `MDB_CORRUPTED` | None |
+| [112](#row-112) | `mdb_cursor_put`, `MDB_MULTIPLE` | Takes only the low 32 bits of the item count. | `MDB_BAD_VALSIZE` or `EINVAL` | None |
 
 ## Details
 
@@ -4141,6 +4144,63 @@ transaction was freed, the program can crash.
 **What rlmdb does.** The cursor does not need its transaction, and is closed.
 
 **Interop impact.** None.
+
+<a id="row-110"></a>
+### Row 110: Commits after the highest transaction id are lost
+
+**Where in C.** `mdb.c`, `mdb_txn_renew0`. A write transaction gets the last
+txnid plus 1.
+
+**What C does.** In a damaged or crafted file the last txnid can be 2^64-1.
+The next one is then 0. In 0.9 the commit succeeds, but the other meta page
+counts as newer. The changes are gone at the next open of the environment,
+or at once with `MDB_NOLOCK`. 1.0 fails later: the put returns
+`MDB_PROBLEM`.
+
+**What rlmdb does.** The begin of the write transaction fails with
+`MDB_CORRUPTED`. The data can still be read and copied.
+
+**Interop impact.** None.
+
+**Tests.** `rlmdb/tests/handbuilt.rs`,
+`no_write_follows_the_highest_txnid`.
+
+<a id="row-111"></a>
+### Row 111: A put into a `P_LEAF2` page of a plain database
+
+**Where in C.** `mdb.c`, `_mdb_cursor_put` (0.9 line 6861, 1.0 line 8749) and
+`mdb_node_add` (0.9 line 7508, 1.0 line 9388).
+
+**What C does.** A `P_LEAF2` page holds keys without data. Only the
+duplicates of an `MDB_DUPFIXED` database are on such pages. A crafted file can
+have one in another database. A put then stores the key and returns success,
+and the data is lost. With `MDB_RESERVE`, `mv_data` stays as the program
+passed it.
+
+**What rlmdb does.** The put fails with `MDB_CORRUPTED`. A put with
+`MDB_RESERVE` also checks that it made as much room as was asked for.
+
+**Interop impact.** None.
+
+**Tests.** `rlmdb/tests/handbuilt.rs`,
+`a_put_into_a_page_without_data_is_refused`.
+
+<a id="row-112"></a>
+### Row 112: `MDB_MULTIPLE` cuts the item count to 32 bits
+
+**Where in C.** `mdb.c`, `_mdb_cursor_put`. `dcount` is an `unsigned int`.
+
+**What C does.** The count is a `size_t` in `data[1].mv_size`. Of a count of
+2^62+3, C takes 3. It stores three items and returns success.
+
+**What rlmdb does.** It takes the whole count. The put returns
+`MDB_BAD_VALSIZE` if the size of all items does not fit in a `size_t`, and
+`EINVAL` if it is more than any array can have. Any other count that is
+larger than the array is an error of the program, as in C.
+
+**Interop impact.** None.
+
+**Tests.** `rlmdb-capi/tests/capi_valsize.rs`.
 
 ## LMDB 1.0
 

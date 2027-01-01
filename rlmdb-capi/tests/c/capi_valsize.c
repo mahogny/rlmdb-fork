@@ -19,6 +19,7 @@
  *
  * Prints "capi_valsize: N checks, F failures" and exits 1 on failures.
  */
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -133,6 +134,15 @@ int main(int argc, char **argv)
 		m[0] = bv(buf, SIZE_MAX);
 		m[1] = bv(NULL, 2);
 		RC(mdb_cursor_put(cf, &k, m, MDB_MULTIPLE), MDB_BAD_VALSIZE);
+#ifdef LMDB_RUST
+		/* C takes the low 32 bits of the count, and stores 3 items
+		 * (KNOWN_C_BUGS.md row 112). */
+		m[0] = bv(buf, 4);
+		m[1] = bv(NULL, ((size_t)1 << 62) + 3);
+		RC(mdb_cursor_put(cf, &k, m, MDB_MULTIPLE), MDB_BAD_VALSIZE);
+		m[0] = bv(buf, 2);
+		RC(mdb_cursor_put(cf, &k, m, MDB_MULTIPLE), EINVAL);
+#endif
 	}
 
 	/* The other checks come first. A parent with an active child is

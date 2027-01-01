@@ -1385,3 +1385,259 @@ fn a_long_run_at_a_written_page_is_refused() {
         }
     }
 }
+
+/// Opens `file` in `dir` without a lock file, with or without `WRITE_MAP`.
+fn open_file(dir: &std::path::Path, file: &[u8], write_map: bool) -> Environment {
+    std::fs::write(dir.join("data.mdb"), file).unwrap();
+    let mut flags = rlmdb::EnvironmentFlags::NO_LOCK;
+    if write_map {
+        flags |= rlmdb::EnvironmentFlags::WRITE_MAP;
+    }
+    Environment::builder().flags(flags).open(dir).unwrap()
+}
+
+/// Puts of `len` bytes under `key`, each in a transaction of its own, fail with
+/// `MDB_CORRUPTED`. Among them are those that reserve room, for which a program
+/// would otherwise write past the end of a page.
+fn puts_are_refused(what: &str, file: &[u8], key: &[u8], len: usize) {
+    let value = vec![7; len];
+    let none = WriteFlags::empty();
+    for write_map in [false, true] {
+        for how in ["put", "reserve", "cursor_reserve"] {
+            let what = format!("{what}: {how}, write map {write_map}");
+            let dir = common::tempdir();
+            let env = open_file(dir.path(), file, write_map);
+            let mut txn = env.begin_rw_txn().unwrap();
+            let done = match how {
+                "put" => txn.put(Dbi::MAIN, key, &value, none).map(|()| 0),
+                "reserve" => txn.reserve(Dbi::MAIN, key, len, none).map(|r| r.len()),
+                _ => {
+                    let c = txn.open_cursor(Dbi::MAIN).unwrap();
+                    txn.cursor_reserve(c, key, len, none).map(|r| r.len())
+                }
+            };
+            expect_corrupted(&what, done);
+            assert!(txn.commit().is_err(), "{what}");
+        }
+    }
+}
+
+/// The leaf of a plain database claims to be a `P_LEAF2` page, which has keys
+/// and no data (KNOWN_C_BUGS.md row 111).
+#[test]
+fn a_put_into_a_page_without_data_is_refused() {
+    for layout in [&V09, &V10] {
+        let mut page = vec![0u8; PS];
+        PageMut::with_layout(&mut page, layout).init(2, P_LEAF | rlmdb::format::page::P_LEAF2);
+        let (lower, upper) = {
+            let r = rlmdb::format::PageRef::with_layout(&page, layout).unwrap();
+            (r.lower(), r.upper())
+        };
+        let mut p = PageMut::with_layout(&mut page, layout);
+        p.set_lower(lower + 2);
+        p.set_upper(upper - 6);
+        let hdr = layout.page_hdr;
+        page[hdr..hdr + 8].copy_from_slice(b"existing");
+        let main = Db {
+            pad: 8,
+            depth: 1,
+            leaf_pages: 1,
+            entries: 1,
+            root: 2,
+            ..Db::default()
+        };
+        let file = file_with(layout, PS, &[page], main);
+        for key in [b"existing", b"new key!"] {
+            puts_are_refused(&format!("{:?} {key:?}", layout.format), &file, key, 1000);
+        }
+    }
+}
+
+/// A free-list record names the leaf that a put is about to change. The put
+/// copied the root into that page, and then took the copy for the leaf.
+#[test]
+fn a_put_through_a_page_that_is_also_free_is_refused() {
+    for layout in [&V09, &V10] {
+        let mut free = vec![0u8; PS];
+        let mut p = PageMut::with_layout(&mut free, layout);
+        p.init(5, P_LEAF);
+        let list: Vec<u8> = [1u64, 3].iter().flat_map(|n| n.to_ne_bytes()).collect();
+        p.add_node(0, &1u64.to_ne_bytes(), NodeData::Inline(&list), 0)
+            .unwrap();
+        let pages = [
+            branch_of(layout, PS, 2, &[(b"", 3), (b"m", 4)]),
+            leaf_of(layout, PS, 3, &[b"a"]),
+            leaf_of(layout, PS, 4, &[b"m"]),
+            free,
+        ];
+        let free = Db {
+            depth: 1,
+            leaf_pages: 1,
+            entries: 1,
+            root: 5,
+            ..Db::default()
+        };
+        let main = Db {
+            depth: 2,
+            branch_pages: 1,
+            leaf_pages: 2,
+            entries: 2,
+            root: 2,
+            ..Db::default()
+        };
+        let file = file_with_dbs(layout, PS, &pages, free, main, 5);
+        puts_are_refused(&format!("{:?}", layout.format), &file, b"b", 1000);
+    }
+}
+
+/// A free-list record names the overflow page of the value that a put
+/// overwrites. The put copied the leaf into that page, and then wrote the value
+/// over it. A value that does not fit there left a transaction that committed.
+#[test]
+fn a_put_over_a_value_whose_page_is_also_free_is_refused() {
+    for layout in [&V09, &V10] {
+        let mut leaf = vec![0u8; PS];
+        let mut p = PageMut::with_layout(&mut leaf, layout);
+        p.init(2, P_LEAF);
+        let big = NodeData::Overflow {
+            pgno: 3,
+            data_len: 3000,
+        };
+        p.add_node(0, b"a", big, 0).unwrap();
+        let mut run = vec![0u8; PS];
+        PageMut::with_layout(&mut run, layout).init(3, rlmdb::format::page::P_OVERFLOW);
+        // The page count is the last field of the header.
+        run[layout.page_hdr - 4..layout.page_hdr].copy_from_slice(&1u32.to_ne_bytes());
+        let mut free = vec![0u8; PS];
+        let mut p = PageMut::with_layout(&mut free, layout);
+        p.init(4, P_LEAF);
+        let list: Vec<u8> = [1u64, 3].iter().flat_map(|n| n.to_ne_bytes()).collect();
+        p.add_node(0, &1u64.to_ne_bytes(), NodeData::Inline(&list), 0)
+            .unwrap();
+        let free_db = Db {
+            depth: 1,
+            leaf_pages: 1,
+            entries: 1,
+            root: 4,
+            ..Db::default()
+        };
+        let main = Db {
+            depth: 1,
+            leaf_pages: 1,
+            overflow_pages: 1,
+            entries: 1,
+            root: 2,
+            ..Db::default()
+        };
+        let file = file_with_dbs(layout, PS, &[leaf, run, free], free_db, main, 5);
+        for len in [3000, 10_000] {
+            puts_are_refused(&format!("{:?} {len}", layout.format), &file, b"a", len);
+        }
+    }
+}
+
+/// The newest snapshot has the highest txnid there is. It can be read, and
+/// nothing can be written after it (KNOWN_C_BUGS.md row 110).
+#[test]
+fn no_write_follows_the_highest_txnid() {
+    for layout in [&V09, &V10] {
+        let main = Db {
+            depth: 1,
+            leaf_pages: 1,
+            entries: 1,
+            root: 2,
+            ..Db::default()
+        };
+        let none = Db {
+            root: P_INVALID,
+            ..Db::default()
+        };
+        let pages = [leaf_of(layout, PS, 2, &[b"a"])];
+        let file = file_with_dbs(layout, PS, &pages, none, main, u64::MAX);
+        let dir = common::tempdir();
+        let env = open_file(dir.path(), &file, false);
+        let txn = env.begin_ro_txn().unwrap();
+        assert_eq!(txn.get(Dbi::MAIN, b"a").unwrap(), Some(&b"v"[..]));
+        drop(txn);
+        expect_corrupted("begin", env.begin_rw_txn().map(|_| ()));
+        expect_corrupted("begin again", env.begin_rw_txn().map(|_| ()));
+    }
+}
+
+/// Two nodes of a 1.0 leaf overlap. The compacting copy gives the overflow
+/// reference of the first a new txnid, and that is the header of the second. Its
+/// size changes from that of a DB record to 1.
+#[test]
+fn a_compacting_copy_of_overlapping_nodes_is_refused() {
+    let mut leaf = vec![0u8; PS];
+    let mut p = PageMut::with_layout(&mut leaf, &V10);
+    p.init(2, P_LEAF);
+    let (hdr, first) = (V10.page_hdr, 3000);
+    // The header of the second node is the second word of the reference.
+    let second = first + 8 + 2 + 8;
+    p.set_lower(4);
+    p.set_upper((first - hdr) as u16);
+    let mut put = |at: usize, bytes: &[u8]| leaf[at..at + bytes.len()].copy_from_slice(bytes);
+    put(hdr, &((first - hdr) as u16).to_ne_bytes());
+    put(hdr + 2, &((second - hdr) as u16).to_ne_bytes());
+    put(first, &100u32.to_ne_bytes());
+    put(first + 4, &[1, 0, 2, 0, b'a', b'a']);
+    put(first + 10, &3u64.to_ne_bytes());
+    put(second, &(48u64 | u64::from(F_SUBDATA) << 32).to_ne_bytes());
+    put(second + 8, &1u64.to_ne_bytes());
+    put(second + 8 + 40, &P_INVALID.to_ne_bytes());
+    let mut run = vec![0u8; PS];
+    let mut p = PageMut::with_layout(&mut run, &V10);
+    p.init(3, rlmdb::format::page::P_OVERFLOW);
+    run[20..24].copy_from_slice(&1u32.to_ne_bytes());
+    let main = Db {
+        depth: 1,
+        leaf_pages: 1,
+        overflow_pages: 1,
+        entries: 2,
+        root: 2,
+        ..Db::default()
+    };
+    let dir = common::tempdir();
+    let env = open_file(dir.path(), &file_with(&V10, PS, &[leaf, run], main), false);
+    let to = common::disk_tempdir();
+    let to = std::fs::File::create(to.path().join("copy")).unwrap();
+    #[cfg(unix)]
+    let to = std::os::fd::AsFd::as_fd(&to);
+    #[cfg(windows)]
+    let to = std::os::windows::io::AsHandle::as_handle(&to);
+    expect_corrupted("copy", env.copy_to_fd(to, true));
+}
+
+/// The sub-page of an `MDB_DUPFIXED` database says that its items have no
+/// bytes. `MDB_GET_MULTIPLE` must not report success for them, because an empty
+/// result means that there was nothing to fetch.
+#[test]
+fn get_multiple_of_items_without_bytes_is_refused() {
+    let dir = common::tempdir();
+    let env = Environment::builder().open(dir.path()).unwrap();
+    let mut txn = env.begin_rw_txn().unwrap();
+    let flags = rlmdb::DatabaseFlags::DUP_SORT | rlmdb::DatabaseFlags::DUP_FIXED;
+    txn.create_db(None, flags).unwrap();
+    for item in [b"1111", b"2222"] {
+        txn.put(Dbi::MAIN, b"k", item, WriteFlags::empty()).unwrap();
+    }
+    txn.commit().unwrap();
+    let env_page_size = env.stat().unwrap().page_size as usize;
+    drop(env);
+    let mut file = std::fs::read(dir.path().join("data.mdb")).unwrap();
+    // `mp_pad`, the item size, is right before the page flags.
+    let flags = P_LEAF | rlmdb::format::page::P_LEAF2 | P_SUBP;
+    // A sub-page keeps its `P_DIRTY` flag in the file.
+    let word = |at: usize| u16::from_ne_bytes([file[at], file[at + 1]]);
+    let found: Vec<usize> = (2 * env_page_size..file.len() - 4)
+        .filter(|&at| word(at) == 4 && word(at + 2) & !P_DIRTY == flags)
+        .collect();
+    assert_eq!(found.len(), 1);
+    file[found[0]..found[0] + 2].fill(0);
+    let env = open_file(dir.path(), &file, false);
+    let txn = env.begin_ro_txn().unwrap();
+    let mut c = txn.cursor(Dbi::MAIN).unwrap();
+    c.first().unwrap();
+    expect_corrupted("get_multiple", c.get_multiple().map(|_| ()));
+}
