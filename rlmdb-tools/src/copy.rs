@@ -37,7 +37,7 @@ pub fn run(tool: &mut Tool, args: &[Vec<u8>]) -> i32 {
     // C: for (; argc > 1 && argv[1][0] == '-'; argc--, argv++)
     let mut first = 1;
     let mut valid = true;
-    while args.len() - first > 0 && args[first].first() == Some(&b'-') {
+    while first < args.len() && args[first].first() == Some(&b'-') {
         match args[first].as_slice() {
             b"-n" => flags |= EnvironmentFlags::NO_SUB_DIR,
             b"-c" => compact = true,
