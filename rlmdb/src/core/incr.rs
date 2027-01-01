@@ -57,8 +57,8 @@
 //!   and is part of the snapshot that this dump pins. A larger `mp_txnid`
 //!   is a free page that a writer rewrote since, or a page of an aborted
 //!   transaction. With `PREV_SNAPSHOT` it is also a page of the latest
-//!   commit. The meta page of that commit is left out too, because the
-//!   dump is one of the previous snapshot, as a plain copy is.
+//!   commit. That commit is left out, because the dump is one of the
+//!   previous snapshot, as a plain copy is.
 //! * For an overflow header, its run of `mp_pages` pages is not empty,
 //!   and ends by the last page of the snapshot and by the end of the
 //!   file.
@@ -66,7 +66,13 @@
 //!   written whole, and overlaps an earlier record where it begins
 //!   inside one.
 //!
-//! The meta pages follow the same bound (`mm_txnid <= snapshot`).
+//! The meta pages follow the same bound (`mm_txnid <= snapshot`), with two
+//! exceptions. Both keep the target from going back to a snapshot of the
+//! base whose pages the load overwrote (`KNOWN_C_BUGS.md` row 106):
+//!
+//! * A meta page that a rollback left without a snapshot is in the dump.
+//! * In place of a meta page that is newer than the snapshot, the dump has
+//!   the snapshot itself a second time.
 //!
 //! Every page of the snapshot that was written after `txnid` is in the
 //! dump. C 1.0 and rlmdb stamp each page they write with the txnid of the
@@ -164,10 +170,11 @@ use std::path::Path;
 use std::sync::{Arc, MutexGuard, RwLockWriteGuard};
 
 use crate::consts::NUM_METAS;
-use crate::core::copy::{read_exact_at, AlignedBuf};
+use crate::core::copy::{hide_newer_meta, read_exact_at, AlignedBuf};
 use crate::core::env::{Environment, WriterState};
 use crate::core::reader::{LocalReadersGuard, LockRegion};
 use crate::core::registry::{LocalWriter, NO_OWNER};
+use crate::core::rollback::holds_snapshot;
 use crate::core::txn::Transaction;
 use crate::error::{Error, MdbError, Result};
 use crate::format::layout::{Format, Layout, META_TXNID, V10};
@@ -223,8 +230,8 @@ impl Environment {
     ///
     /// While the environment has
     /// [`PREV_SNAPSHOT`](crate::EnvironmentFlags::PREV_SNAPSHOT), the dump
-    /// is one of the previous snapshot. It holds neither the meta page nor
-    /// the pages of the latest commit. C 1.0's dump holds them, cut off
+    /// is one of the previous snapshot, which is then in both meta pages.
+    /// It holds neither the meta page nor the pages of the latest commit. C 1.0's dump holds them, cut off
     /// at the end of the previous snapshot (`KNOWN_C_BUGS.md` row 72).
     ///
     /// # Errors
@@ -246,14 +253,25 @@ impl Environment {
         // Pins the snapshot until the walk is done.
         let txn = self.begin_with_meta_pages(&mut buf.as_mut()[..2 * ps])?;
         let snapshot = txn.id();
+        // A newer meta page names pages that the dump does not hold. Such a
+        // page comes from a commit whose meta page write failed, or without
+        // a lock file from a commit of another process. With PREV_SNAPSHOT
+        // it is that of the latest commit. The dump then has the snapshot in
+        // both meta pages, as a plain copy does.
+        hide_newer_meta(l, ps, &mut buf.as_mut()[..2 * ps], snapshot);
         for i in 0..NUM_METAS {
             let page = &buf.as_mut()[i * ps..(i + 1) * ps];
             let meta_txnid = get_u64(page, l.meta_offset() + META_TXNID).unwrap_or(0);
-            // A newer meta page names pages that the dump does not hold.
-            // Such a page comes from a commit whose meta page write
-            // failed, or without a lock file from a commit of another
-            // process.
-            if txnid < meta_txnid && meta_txnid <= snapshot {
+            let changed = txnid < meta_txnid && meta_txnid <= snapshot;
+            // A rollback leaves a page without a snapshot, with a txnid of 0
+            // or 1. The file that the dump is loaded into still has an older
+            // snapshot there, whose pages the load can overwrite. So the
+            // page must be in the dump. C leaves it out (KNOWN_C_BUGS.md row
+            // 106).
+            let undone = 0 < txnid
+                && txnid < snapshot
+                && Meta::read(&page[l.meta_offset()..]).is_some_and(|m| !holds_snapshot(&m));
+            if changed || undone {
                 write_all(&mut out, page)?;
             }
         }

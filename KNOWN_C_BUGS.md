@@ -135,6 +135,8 @@ leave the rest to the section.
 | [102](#row-102) | `MDB_PREVSNAPSHOT` | A write transaction that does not commit damages the newest snapshot. | Gives it up first. | See details |
 | [103](#row-103) | 1.0 `mdb_drop` on the main DB | Reads past the end of an ordinary key. | Uses only the key. | None |
 | [104](#row-104) | `mdb_pages_xkeep` | Reads a stale slot, and can then keep a page that it should spill. | Checks the index. | Layout can differ |
+| [105](#row-105) | `mdb_cursor_put` | `MDB_CURRENT` with a second flag writes into the duplicates of another key. | Replaces the item. | None |
+| [106](#row-106) | 1.0 `mdb_env_incr_dumpfd` | After a rollback, a loaded dump can be rolled back to a damaged snapshot. | Dumps the undone meta page. | See details |
 
 ## Details
 
@@ -780,7 +782,8 @@ These trust it:
 
 * `mdb_cursor_next` (line 6020). With the flag set, `ki >= NUMKEYS-1`
   gives `MDB_NOTFOUND`.
-* `MDB_GET_MULTIPLE` (line 6532).
+* `MDB_GET_MULTIPLE` (line 6532). After a put with `MDB_APPENDDUP` it
+  returns success without any data.
 * `mdb_cursor_del0` (line 8703).
 
 **What C does.** In a write transaction, a cursor that was at the end
@@ -4022,6 +4025,53 @@ memory that it should write.
 The files can then have another layout, and the same contents. This is the
 one known exception to equal spill decisions. It was only seen with a very
 small limit of dirty pages.
+
+<a id="row-105"></a>
+### Row 105: `MDB_CURRENT` with a second flag writes into another key
+
+**Where in C.** `mdb.c`, `_mdb_cursor_put` (0.9 lines 6912 and 7174, 1.0
+lines 8801 and 9054). The case for the only item of a key compares `flags`
+with `MDB_CURRENT` for equality. With a second flag it does not match.
+
+**What C does.** The cursor is on a key with one item in an `MDB_DUPSORT`
+database. The put has `MDB_CURRENT` and also `MDB_NODUPDATA`,
+`MDB_NOOVERWRITE`, `MDB_APPEND` or `MDB_MULTIPLE`. C then adds the new item
+to the old one. It writes it through the sub-cursor, which was never set up
+for this key. The result depends on how the cursor got there:
+
+* It came with `MDB_NEXT` from the last duplicate of another key. C
+  overwrites that duplicate, leaves garbage at the key of the cursor, and
+  returns success.
+* It came with `MDB_SET`. C returns `EINVAL`, and the transaction can only
+  be aborted.
+
+**What rlmdb does.** It replaces the item, as with `MDB_CURRENT` alone. Row
+100 is the same for a key with several items. With `MDB_NODUPDATA`, an item
+equal to the old one is `MDB_KEYEXIST`, as in C.
+
+**Interop impact.** None.
+
+<a id="row-106"></a>
+### Row 106: An incremental dump leaves out an undone meta page
+
+**Where in C.** `mdb.c` 1.0, `mdb_env_incr_dumpfd` (lines 11894 and 11903)
+and `mdb_env_rollback` (line 4690).
+
+**What C does.** The dump holds a meta page only if its txnid is above that
+of the base. A rollback leaves a meta page with a txnid of 0 or 1, so the
+dump does not hold it. The file that the dump is loaded into keeps an older
+meta page of the base there. If the dump spans two commits or more, the load
+can have overwritten pages of that older snapshot. `mdb_env_rollback` and
+`MDB_PREVSNAPSHOT` then go back to it, and show damaged data. This was found
+by reading C, and was reproduced with an earlier rlmdb, which did the same.
+
+**What rlmdb does.** The dump holds the undone meta page. A dump taken with
+`MDB_PREVSNAPSHOT` holds the snapshot in both meta pages, as a plain copy
+does. `mdb_env_rollback` also refuses a previous snapshot that is not the
+one right before the current one. That covers dumps made by C.
+
+**Interop impact.** Such a dump has one page more than that of C. C can load
+it.
 
 ## LMDB 1.0
 

@@ -342,7 +342,7 @@ impl Environment {
 /// * With `MDB_PREVSNAPSHOT`, always. The other page is then that of the
 ///   latest commit (`KNOWN_C_BUGS.md` row 69), and the copy is a copy of
 ///   the previous snapshot.
-fn hide_newer_meta(l: &Layout, ps: usize, metas: &mut [u8], txnid: u64) {
+pub(crate) fn hide_newer_meta(l: &Layout, ps: usize, metas: &mut [u8], txnid: u64) {
     let own = (txnid & 1) as usize * ps + l.meta_offset();
     let other = (!txnid & 1) as usize * ps + l.meta_offset();
     let txnid_at = |metas: &[u8], meta: usize| get_u64(metas, meta + META_TXNID);

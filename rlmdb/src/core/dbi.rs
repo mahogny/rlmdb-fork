@@ -95,6 +95,14 @@ pub(crate) const DB_USRVALID: u8 = 0x10;
 /// `mx_dbflag` bit: the DB is a `MDB_DUPSORT` sub-DB (`DB_DUPDATA`).
 pub(crate) const DB_DUPDATA: u8 = 0x20;
 
+/// State bit of a view in a nested transaction: an ancestor created the
+/// database (`DB_NEW` there), so no commit has it yet.
+///
+/// C has no such bit. A nested transaction clears `DB_NEW` in its copy of the
+/// views, because the handle is not its own to close. It still must not open
+/// the handle for other transactions.
+pub(crate) const DB_NEW_ABOVE: u8 = 0x40;
+
 /// One slot of the environment's DBI table (`me_dbxs[i]` + `me_dbflags[i]`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DbiSlot {
@@ -1030,7 +1038,7 @@ impl TxnCore<'_> {
         let slot = DbiSlot {
             name: Some(name.into()),
             flags: (u32::from(e.db.flags) & PERSISTENT_FLAGS) as u16,
-            valid: e.state & DB_NEW == 0,
+            valid: e.state & (DB_NEW | DB_NEW_ABOVE) == 0,
             created_by: self.txnid,
             custom_cmp: None,
             custom_dcmp: None,

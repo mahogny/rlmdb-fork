@@ -29,7 +29,7 @@ use crate::core::cursor_put::{NodeVal, MDB_NOSPILL};
 use crate::core::dbi::{name_id, DB_DIRTY, DB_STALE};
 use crate::core::page_ops;
 use crate::core::split::node_body;
-use crate::core::txn_rw::{FailOnPanic, RwTxn, TXN_DIRTY, TXN_ERROR};
+use crate::core::txn_rw::{fail_on_panic, RwTxn, TXN_DIRTY, TXN_ERROR};
 use crate::core::wcursor::{CRef, SUBPAGE};
 use crate::error::{Error, MdbError, Result};
 use crate::format::node::{F_DUPDATA, F_SUBDATA};
@@ -62,10 +62,9 @@ impl<'env> RwTxn<'env> {
     /// `_mdb_cursor_del`: delete the item at `mc`. With `MDB_NODUPDATA`,
     /// delete all duplicates of its key.
     pub(crate) fn del_at(&mut self, mc: CRef, flags: u32) -> Result<()> {
-        let mut txn = FailOnPanic::new(self);
-        let rc = txn.del_at0(mc, flags);
+        let rc = fail_on_panic(self, |txn| txn.del_at0(mc, flags));
         if let Err(e) = &rc {
-            txn.fail_unless_clean(e);
+            self.fail_unless_clean(e);
         }
         rc
     }
@@ -947,11 +946,12 @@ impl<'env> RwTxn<'env> {
         data: Option<&[u8]>,
         flags: u32,
     ) -> Result<()> {
-        let mut txn = FailOnPanic::new(self);
-        let slot = txn.open_slot(dbi, false);
-        let rc = txn.del0_with(CRef::main(slot), key, data, flags);
-        txn.close_slot(slot);
-        rc
+        fail_on_panic(self, |txn| {
+            let slot = txn.open_slot(dbi, false);
+            let rc = txn.del0_with(CRef::main(slot), key, data, flags);
+            txn.close_slot(slot);
+            rc
+        })
     }
 
     fn del0_with(&mut self, mc: CRef, key: &[u8], data: Option<&[u8]>, flags: u32) -> Result<()> {
@@ -1016,7 +1016,7 @@ impl<'env> RwTxn<'env> {
                 return self.drop_main_with_named_dbs(del);
             }
         }
-        FailOnPanic::new(self).mdb_drop0(dbi, del)
+        fail_on_panic(self, |txn| txn.mdb_drop0(dbi, del))
     }
 
     /// LMDB 1.0's `mdb_drop` of the main DB when it may record named
@@ -1043,7 +1043,7 @@ impl<'env> RwTxn<'env> {
         let rc = match rc {
             // Already empty: nothing to do, the record stays as it is.
             Ok(false) => Ok(()),
-            Ok(true) => FailOnPanic::new(self).mdb_drop0(MAIN_DBI as usize, del),
+            Ok(true) => fail_on_panic(self, |txn| txn.mdb_drop0(MAIN_DBI as usize, del)),
             Err(e) => Err(e),
         };
         self.close_cursor(id);
@@ -1109,6 +1109,18 @@ impl<'env> RwTxn<'env> {
     }
 
     fn mdb_drop0(&mut self, dbi: usize, del: bool) -> Result<()> {
+        // Can't delete the main DB.
+        let deleted = if del && dbi >= CORE_DBS as usize {
+            // Look the handle up before anything changes. Another thread can
+            // close it at any time. After the pages are freed, a failure
+            // here would leave a record that names freed pages.
+            let seq = self.core.dbs.borrow()[dbi].seq;
+            let registration = self.core.env.dbis.registration(dbi, seq)?;
+            let name = registration.name.clone().ok_or(MdbError::BadDbi)?;
+            Some((seq, registration, name))
+        } else {
+            None
+        };
         let slot = self.open_slot(dbi, true);
         let mc = CRef::main(slot);
         let subs = u32::from(self.db_of(mc).flags) & MDB_DUPSORT != 0;
@@ -1120,11 +1132,7 @@ impl<'env> RwTxn<'env> {
             }
         }
         let rc = rc.and_then(|()| {
-            // Can't delete the main DB.
-            if del && dbi >= CORE_DBS as usize {
-                let seq = self.core.dbs.borrow()[dbi].seq;
-                let registration = self.core.env.dbis.registration(dbi, seq)?;
-                let name = registration.name.clone().ok_or(MdbError::BadDbi)?;
+            if let Some((seq, registration, name)) = deleted {
                 if let Err(e) = self.del0(MAIN_DBI as usize, &name, None, u32::from(F_SUBDATA)) {
                     self.w.flags |= TXN_ERROR;
                     return Err(e);

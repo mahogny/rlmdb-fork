@@ -67,7 +67,9 @@
 use std::sync::Arc;
 
 use crate::consts::*;
-use crate::core::dbi::{name_id, DbiRegistry, TxnDb, DB_DIRTY, DB_NEW, DB_STALE, DB_VALID};
+use crate::core::dbi::{
+    name_id, DbiRegistry, TxnDb, DB_DIRTY, DB_NEW, DB_NEW_ABOVE, DB_STALE, DB_VALID,
+};
 use crate::core::dirty::{DirtyPages, Layer, SpillSet};
 use crate::core::txn::TxnCore;
 use crate::core::txn_rw::{RwTxn, WriteState, TXN_ERROR, TXN_FINISHED, TXN_HAS_CHILD};
@@ -193,15 +195,19 @@ impl<'env> RwTxn<'env> {
         self.check_usable()?;
         let depth = self.w.cursors.depth() + 1;
 
-        // Copy parent's mt_dbflags, but clear DB_NEW.
+        // Copy parent's mt_dbflags, but clear DB_NEW. DB_NEW_ABOVE says that
+        // it was set.
         let dbs: Vec<TxnDb> = self
             .core
             .dbs
             .get_mut()
             .iter()
-            .map(|e| TxnDb {
-                state: e.state & !DB_NEW,
-                ..*e
+            .map(|e| {
+                let mut child = *e;
+                if e.state & DB_NEW != 0 {
+                    child.state = e.state & !DB_NEW | DB_NEW_ABOVE;
+                }
+                child
             })
             .collect();
         let mut core = TxnCore::new(self.core.env, dbs);
@@ -336,9 +342,11 @@ impl<'env> RwTxn<'env> {
                 let keep_new = if i < CORE_DBS as usize || !same {
                     0
                 } else {
-                    pe.state & DB_NEW
+                    pe.state & (DB_NEW | DB_NEW_ABOVE)
                 };
                 *pe = *ce;
+                // The bit of the child is about this transaction.
+                pe.state &= !DB_NEW_ABOVE;
                 pe.state |= keep_new;
             }
 

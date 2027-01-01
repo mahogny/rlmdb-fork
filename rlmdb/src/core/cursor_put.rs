@@ -54,7 +54,7 @@ use crate::core::cursor::{
 use crate::core::dbi::DB_DIRTY;
 use crate::core::freelist::PageInit;
 use crate::core::page_ops::{self, even, KeyUpdate, NodeBody};
-use crate::core::txn_rw::{FailOnPanic, RwTxn, TXN_ERROR};
+use crate::core::txn_rw::{fail_on_panic, RwTxn, TXN_ERROR};
 use crate::core::wcursor::{CRef, SUBPAGE};
 use crate::error::{Error, MdbError, Result};
 use crate::format::layout::{Format, Layout, OverflowRef, NODE_SIZE};
@@ -429,10 +429,9 @@ impl<'env> RwTxn<'env> {
         data: PutData<'_>,
         flags: u32,
     ) -> Result<usize> {
-        let mut txn = FailOnPanic::new(self);
-        let rc = txn.put_at0(mc, key, data, flags);
+        let rc = fail_on_panic(self, |txn| txn.put_at0(mc, key, data, flags));
         if let Err(e) = &rc {
-            txn.fail_unless_clean(e);
+            self.fail_unless_clean(e);
         }
         rc
     }
@@ -496,7 +495,7 @@ impl<'env> RwTxn<'env> {
             self.check_dupfixed_size(mc, data.size)?;
         }
         if dupsort
-            && flags == MDB_CURRENT
+            && flags & (MDB_CURRENT | MDB_APPENDDUP | MDB_MULTIPLE) == MDB_CURRENT
             && self.current_single_overflows(mc, key.len(), data.size)?
         {
             // C overwrites the only item of the key in place
@@ -1157,6 +1156,13 @@ impl<'env> RwTxn<'env> {
                         return Err(MdbError::KeyExist.into());
                     }
                     // Overwrite it.
+                    return Ok(DupStep::Current);
+                }
+                if *flags & (MDB_CURRENT | MDB_APPENDDUP) == MDB_CURRENT {
+                    // MDB_CURRENT with another flag still replaces the item.
+                    // C adds the new item to the old one, through a
+                    // sub-cursor that can be in the duplicates of another
+                    // key (KNOWN_C_BUGS.md row 105).
                     return Ok(DupStep::Current);
                 }
                 if let Some(pgno) = overflow {

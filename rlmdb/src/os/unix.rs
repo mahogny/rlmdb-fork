@@ -753,15 +753,12 @@ impl DataMap {
         {
             return false;
         }
-        for (i, b) in bytes.iter().enumerate() {
-            // SAFETY: offset + i < end <= len, so the byte is inside the
-            // mapping. The check above made sure that the map is writable
-            // and that the byte is inside the file. The meta pages are
-            // never handed out as slices, because `slice` refuses them.
-            // Everyone reads them with volatile reads. Only the writer
-            // writes them, and it holds the writer lock.
-            unsafe { ptr::write_volatile(self.ptr.add(offset + i), *b) };
-        }
+        // SAFETY: end <= len, so the bytes are inside the mapping. The check
+        // above made sure that it is writable and that the bytes are inside
+        // the file. The meta pages are never handed out as slices, because
+        // `slice` refuses them. Only the writer writes them, and it holds
+        // the writer lock.
+        unsafe { super::copy_to_shared(self.ptr.add(offset).cast(), bytes) };
         true
     }
 
@@ -860,8 +857,9 @@ impl DataMap {
 
     /// Copies `out.len()` bytes at `offset` with volatile reads. This is
     /// for data that other processes may be writing concurrently, which
-    /// is the meta pages. Returns `false` if the range is not mapped or
-    /// beyond the file.
+    /// is the meta pages. Each aligned 8-byte field is read at once, so it
+    /// is never half old and half new. Returns `false` if the range is not
+    /// mapped or beyond the file.
     pub fn read_volatile(&self, offset: usize, out: &mut [u8]) -> bool {
         let Some(end) = offset.checked_add(out.len()) else {
             return false;
@@ -872,12 +870,9 @@ impl DataMap {
         {
             return false;
         }
-        for (i, b) in out.iter_mut().enumerate() {
-            // SAFETY: offset + i < end <= len, inside the mapping and file.
-            // A volatile byte read cannot be torn or elided. Concurrent
-            // writes by other processes are expected and tolerated.
-            *b = unsafe { ptr::read_volatile(self.ptr.add(offset + i)) };
-        }
+        // SAFETY: end <= len, so the bytes are inside the mapping, and the check
+        // above made sure that they are inside the file.
+        unsafe { super::copy_from_shared(self.ptr.add(offset).cast(), out) };
         true
     }
 }

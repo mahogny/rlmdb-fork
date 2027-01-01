@@ -142,8 +142,8 @@ const FREED: &str = "a handle used after it was freed (the library frees an ende
 const THREADS: &str = "two threads in one transaction at the same time";
 const DBI_OPEN: &str = "mdb_dbi_open waits for ever when the main database's comparison function \
                         calls back into the library: a documented limit (DETAILS.md)";
-const FORK: &str = "a forked child that closes the inherited environment clears the parent's \
-                    reader slots: being fixed";
+const FORK: &str = "a forked child uses the inherited environment, which is not supported \
+                    (DETAILS.md); capi_fork.rs tests what is";
 
 /// The cases, in the order of `capi_misuse.c`.
 #[rustfmt::skip]

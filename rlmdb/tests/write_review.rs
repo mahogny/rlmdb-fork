@@ -1650,3 +1650,175 @@ fn a_destructor_can_commit_during_a_panic() {
     let txn = env.begin_ro_txn().unwrap();
     assert_eq!(txn.get(Dbi::MAIN, b"k").unwrap(), Some(&b"v"[..]));
 }
+
+thread_local! {
+    /// Whether `panics_once` panics at its next call on this thread.
+    static PANIC_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The usual order. It panics once after `PANIC_NEXT` was set.
+fn panics_once(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    if PANIC_NEXT.take() {
+        panic!("comparator");
+    }
+    a.cmp(b)
+}
+
+/// A comparison function panics in the middle of a drop. The drop runs in a
+/// destructor, which catches the panic and commits. The commit must fail,
+/// also if the thread was unwinding from another panic before.
+#[test]
+fn a_panic_inside_a_destructor_fails_the_transaction() {
+    struct DropsAtTheEnd<'e> {
+        env: &'e Environment,
+        db: Dbi,
+        commit: &'e std::cell::Cell<Option<i32>>,
+    }
+    impl Drop for DropsAtTheEnd<'_> {
+        fn drop(&mut self) {
+            let mut txn = self.env.begin_rw_txn().unwrap();
+            txn.stat(self.db).unwrap();
+            txn.set_compare(Dbi::MAIN, Some(panics_once)).unwrap();
+            PANIC_NEXT.set(true);
+            let run = std::panic::AssertUnwindSafe(|| txn.drop_db(self.db));
+            assert!(std::panic::catch_unwind(run).is_err());
+            self.commit.set(errno(txn.commit()));
+        }
+    }
+    for unwinding in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        // Two databases, so that the delete of the record compares keys.
+        let db = fill_db(&env, "a", 2000, 1);
+        fill_db(&env, "b", 1, 1);
+        let commit = std::cell::Cell::new(None);
+        let run = std::panic::AssertUnwindSafe(|| {
+            let _dropper = DropsAtTheEnd {
+                env: &env,
+                db,
+                commit: &commit,
+            };
+            if unwinding {
+                panic!("of the program");
+            }
+        });
+        assert_eq!(std::panic::catch_unwind(run).is_err(), unwinding);
+        let bad_txn = rlmdb::MdbError::BadTxn.to_err_code();
+        assert_eq!(commit.get(), Some(bad_txn), "unwinding: {unwinding}");
+    }
+}
+
+/// Another thread closes the handle while `drop_db` frees the tree. Either
+/// the database is gone after the commit, or it is whole.
+#[test]
+fn a_handle_closed_during_its_drop() {
+    // Spread the closes over the time that the drop takes.
+    let drop_time = {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let db = fill_db(&env, "a", 20_000, 1);
+        let mut txn = env.begin_rw_txn().unwrap();
+        let start = std::time::Instant::now();
+        txn.drop_db(db).unwrap();
+        start.elapsed()
+    };
+    for round in 0..60u32 {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let db = fill_db(&env, "a", 20_000, 1);
+        let start = std::sync::Barrier::new(2);
+        let mut txn = env.begin_rw_txn().unwrap();
+        let dropped = std::thread::scope(|s| {
+            s.spawn(|| {
+                start.wait();
+                let now = std::time::Instant::now();
+                while now.elapsed() < drop_time * round / 50 {
+                    std::hint::spin_loop();
+                }
+                env.close_db(db);
+            });
+            start.wait();
+            txn.drop_db(db)
+        });
+        // The transaction has something to write also if the drop failed.
+        let none = WriteFlags::empty();
+        let put = txn.put(Dbi::MAIN, b"k", b"v", none);
+        if put.and_then(|()| txn.commit()).is_ok() && dropped.is_ok() {
+            let txn = env.begin_ro_txn().unwrap();
+            assert!(txn.open_db(Some("a")).is_err(), "round {round}");
+            continue;
+        }
+        // The pages of "a" are free if the drop was half done.
+        fill_db(&env, "b", 20_000, 2);
+        fill_db(&env, "b", 20_000, 3);
+        check_db(&env, "a", 20_000, 1);
+    }
+}
+
+/// `MDB_CURRENT` with a second flag replaces the only item of a key, as
+/// `MDB_CURRENT` alone does. C writes the item among the duplicates of the
+/// key before it (KNOWN_C_BUGS.md row 105).
+#[test]
+fn current_with_another_flag_on_a_single_item() {
+    let flags = [
+        WriteFlags::empty(),
+        WriteFlags::NO_DUP_DATA,
+        WriteFlags::NO_OVERWRITE,
+        WriteFlags::APPEND,
+    ];
+    let cases = |fixed: bool| flags.map(Some).into_iter().chain(fixed.then_some(None));
+    for fixed in [false, true] {
+        // `None` is MDB_MULTIPLE, with two items.
+        for extra in cases(fixed) {
+            for n in [3u32, 2000] {
+                for by_next in [false, true] {
+                    let what = format!("{fixed} {extra:?} {n} {by_next}");
+                    let dir = common::tempdir();
+                    let env = env(dir.path());
+                    let mut txn = env.begin_rw_txn().unwrap();
+                    let mut db_flags = DatabaseFlags::CREATE | DatabaseFlags::DUP_SORT;
+                    if fixed {
+                        db_flags |= DatabaseFlags::DUP_FIXED;
+                    }
+                    let db = txn.create_db(Some("d"), db_flags).unwrap();
+                    let none = WriteFlags::empty();
+                    let item_of = |i: u32| format!("a{i:06}").into_bytes();
+                    for i in 0..n {
+                        txn.put(db, b"A", &item_of(i), none).unwrap();
+                    }
+                    txn.put(db, b"B", b"b000001", none).unwrap();
+                    let c = txn.open_cursor(db).unwrap();
+                    if by_next {
+                        txn.cursor_get(c, Some(b"A"), None, CursorOp::Set).unwrap();
+                        get(&mut txn, c, CursorOp::LastDup);
+                        get(&mut txn, c, CursorOp::Next);
+                    } else {
+                        txn.cursor_get(c, Some(b"B"), None, CursorOp::Set).unwrap();
+                    }
+                    let current = WriteFlags::CURRENT;
+                    match extra {
+                        Some(extra) => txn.cursor_put(c, b"B", b"b000003", current | extra),
+                        None => txn
+                            .cursor_put_multiple(c, b"B", b"b000002b000003", 7, current)
+                            .map(|n| assert_eq!(n, 2, "{what}")),
+                    }
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let here = get(&mut txn, c, CursorOp::GetCurrent);
+                    assert_eq!(here, item("B", "b000003"), "{what}");
+                    txn.commit().unwrap();
+
+                    let txn = env.begin_ro_txn().unwrap();
+                    let mut c = txn.cursor(db).unwrap();
+                    for i in 0..n {
+                        let (k, v) = c.next().unwrap().unwrap();
+                        assert_eq!((k, v), (&b"A"[..], &item_of(i)[..]), "{what}");
+                    }
+                    let last = c.next().unwrap();
+                    assert_eq!(last, Some((&b"B"[..], &b"b000003"[..])), "{what}");
+                    assert_eq!(c.next().unwrap(), None, "{what}");
+                    assert_eq!(txn.stat(db).unwrap().entries, n as usize + 1, "{what}");
+                }
+            }
+        }
+    }
+}

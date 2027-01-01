@@ -1460,3 +1460,67 @@ fn a_dead_reader_does_not_block_the_load() {
     load_shared(&env, &d).unwrap();
     assert!(same_pages(&data(&base), &data(&src_path)));
 }
+
+/// A dump must replace both meta pages of the base when the other one of the
+/// source is no older snapshot. That is so after a rollback, and with
+/// `PREV_SNAPSHOT`. The base would otherwise keep a snapshot whose pages the
+/// load overwrote, and go back to it (KNOWN_C_BUGS.md row 106).
+#[test]
+fn a_load_leaves_no_overwritten_snapshot() {
+    let put = |env: &Environment, v: u8| {
+        let mut txn = env.begin_rw_txn().unwrap();
+        for i in 0..300u32 {
+            let none = WriteFlags::empty();
+            txn.put(Dbi::MAIN, &i.to_be_bytes(), &[v; 500], none)
+                .unwrap();
+        }
+        txn.commit().unwrap();
+    };
+    let values = |env: &Environment| {
+        let txn = env.begin_ro_txn().unwrap();
+        let mut c = txn.cursor(Dbi::MAIN).unwrap();
+        let mut all = Vec::new();
+        while let Some((k, v)) = c.next().unwrap() {
+            all.push((k.to_vec(), v.to_vec()));
+        }
+        all
+    };
+    for rollback in [true, false] {
+        for commits in 2..=5u8 {
+            let what = format!("rollback {rollback}, {commits} commits");
+            let dir = tmp();
+            let path = dir.path().join("src");
+            std::fs::create_dir(&path).unwrap();
+            let mut src = v10(4096).open(&path).unwrap();
+            for v in 1..=4 {
+                put(&src, v);
+            }
+            let base = copy(&src, dir.path(), "base");
+            let t0 = last_txnid(&src);
+            for v in 5..5 + commits {
+                put(&src, v);
+            }
+            if rollback {
+                src.rollback(last_txnid(&src)).unwrap();
+            } else {
+                drop(src);
+                let prev = EnvironmentFlags::PREV_SNAPSHOT | EnvironmentFlags::READ_ONLY;
+                src = v10(4096).flags(prev).open(&path).unwrap();
+            }
+            let d = dump(&src, t0);
+            let want = values(&src);
+            drop(src);
+
+            let mut env = reopen(&base);
+            env.incr_load(&d[..]).unwrap();
+            assert_eq!(values(&env), want, "{what}");
+            let newest = last_txnid(&env);
+            let e = env.rollback(newest).unwrap_err();
+            assert_eq!(code(&e), MdbError::CantRollback.to_err_code(), "{what}");
+            drop(env);
+            let prev = EnvironmentFlags::PREV_SNAPSHOT | EnvironmentFlags::READ_ONLY;
+            let env = v10(4096).flags(prev).open(&base).unwrap();
+            assert_eq!(values(&env), want, "{what}");
+        }
+    }
+}

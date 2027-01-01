@@ -228,7 +228,7 @@ impl Environment {
         if previous.txnid == 0 || current.txnid != txnid {
             return Err(MdbError::CantRollback.into());
         }
-        // These two checks are not in C.
+        // These checks are not in C.
         //
         // The previous page must be a snapshot, and not the page that a
         // rollback wrote (row 62).
@@ -237,6 +237,13 @@ impl Environment {
         // could hold equal txnids, and the page written would then be the
         // previous one.
         if !holds_snapshot(&previous) || newest != (txnid & 1) as usize {
+            return Err(MdbError::CantRollback.into());
+        }
+        // The previous page must be that of the commit before this one. An
+        // incremental load of a dump made by C can leave an older page of the
+        // base there, and the load has overwritten pages of that snapshot
+        // (row 106).
+        if previous.txnid.checked_add(1) != Some(txnid) {
             return Err(MdbError::CantRollback.into());
         }
         // This check is not in C. A commit that split the pages it freed

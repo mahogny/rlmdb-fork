@@ -848,3 +848,42 @@ fn an_order_set_in_an_aborted_child_reaches_the_parent() {
         assert_eq!(keys_in_order(&env, a), "d c b a", "{how}");
     }
 }
+
+/// A nested transaction opens a new database of its parent again, after the
+/// handle was closed. The database still belongs to the top-level
+/// transaction. The handle is not open for readers, and an abort closes it.
+#[test]
+fn a_child_reopens_a_new_database_of_an_ancestor() {
+    for depth in 1..=2 {
+        for commit in [false, true] {
+            let dir = common::tempdir();
+            let env = env(dir.path(), Format::V09, 1);
+            let mut txn = env.begin_rw_txn().unwrap();
+            let a = txn.create_db(Some("a"), CREATE).unwrap();
+            txn.put(a, b"k", b"v", NONE).unwrap();
+            env.close_db(a);
+            let mut child = txn.begin_nested_txn().unwrap();
+            if depth == 2 {
+                let mut inner = child.begin_nested_txn().unwrap();
+                assert_eq!(inner.create_db(Some("a"), CREATE).unwrap(), a);
+                inner.commit().unwrap();
+            } else {
+                assert_eq!(child.create_db(Some("a"), CREATE).unwrap(), a);
+            }
+            if commit {
+                child.commit().unwrap();
+            } else {
+                child.abort();
+            }
+            {
+                let reader = env.begin_ro_txn().unwrap();
+                assert!(reader.get(a, b"k").is_err());
+            }
+            txn.abort();
+            // There is room for one handle, so that of "a" must be closed.
+            let mut txn = env.begin_rw_txn().unwrap();
+            let b = txn.create_db(Some("b"), CREATE);
+            assert!(b.is_ok(), "{depth} {commit}: {b:?}");
+        }
+    }
+}

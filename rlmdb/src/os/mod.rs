@@ -80,6 +80,76 @@ pub use windows::*;
 #[cfg(not(any(unix, windows)))]
 compile_error!("lmdb: only Unix and Windows are implemented");
 
+/// The size of the words that the meta pages are copied in.
+const WORD: usize = std::mem::size_of::<u64>();
+
+/// Splits `len` bytes at address `addr` into the steps of a copy by words.
+/// Yields the offset and the length of each step. The length is [`WORD`]
+/// where the address is aligned for a whole word, and 1 elsewhere.
+fn word_steps(addr: usize, len: usize) -> impl Iterator<Item = (usize, usize)> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        if at >= len {
+            return None;
+        }
+        let whole = (addr + at) % WORD == 0 && len - at >= WORD;
+        let step = (at, if whole { WORD } else { 1 });
+        at += step.1;
+        Some(step)
+    })
+}
+
+/// Fills `out` from the memory at `src`, which another thread or process may
+/// be writing.
+///
+/// Each aligned 8-byte word is read with one volatile load. The fields of a
+/// meta page that take 8 bytes are aligned, so the copy never holds one half
+/// of an old field and one half of a new one. C loads each field at once as
+/// well.
+///
+/// # Safety
+///
+/// `src` must point to `out.len()` bytes that are mapped and readable.
+unsafe fn copy_from_shared(src: *const u8, out: &mut [u8]) {
+    for (at, n) in word_steps(src as usize, out.len()) {
+        // SAFETY: at + n <= out.len(), and the caller vouches for that many
+        // bytes at `src`. A step of a word starts at an aligned address.
+        unsafe {
+            let p = src.add(at);
+            if n == WORD {
+                let word = p.cast::<u64>().read_volatile();
+                out[at..at + n].copy_from_slice(&word.to_ne_bytes());
+            } else {
+                out[at] = p.read_volatile();
+            }
+        }
+    }
+}
+
+/// Writes `bytes` to the memory at `dst`, which other threads and processes
+/// may be reading. Each aligned 8-byte word is written with one volatile
+/// store, for the reason that [`copy_from_shared`] gives.
+///
+/// # Safety
+///
+/// `dst` must point to `bytes.len()` bytes that are mapped and writable.
+/// Nobody may hold a reference to them, and nobody else may write them
+/// meanwhile.
+unsafe fn copy_to_shared(dst: *mut u8, bytes: &[u8]) {
+    for (at, n) in word_steps(dst as usize, bytes.len()) {
+        // SAFETY: at + n <= bytes.len(), and the caller vouches for that
+        // many bytes at `dst`. A step of a word starts at an aligned
+        // address.
+        unsafe {
+            let p = dst.add(at);
+            match bytes[at..at + n].try_into() {
+                Ok(word) => p.cast::<u64>().write_volatile(u64::from_ne_bytes(word)),
+                Err(_) => p.write_volatile(bytes[at]),
+            }
+        }
+    }
+}
+
 /// Writes the dirty pages of the maps of `file` to the file, where the OS
 /// keeps them apart until they are synced. That is OpenBSD
 /// ([`MAP_NEEDS_INVALIDATE`]). It does nothing elsewhere.
@@ -331,6 +401,39 @@ mod tests {
     use super::*;
     use crate::format::layout::Format;
     use std::io::Write;
+
+    /// A copy takes every aligned 8-byte word in one step, and covers each
+    /// byte once, wherever it starts.
+    #[test]
+    fn shared_copies_go_by_words() {
+        #[repr(align(8))]
+        struct Aligned([u8; 64]);
+        for start in 0..16 {
+            for len in 0..48 {
+                let mut next = 0;
+                for (at, n) in word_steps(start, len) {
+                    assert_eq!(at, next);
+                    let whole = (start + at) % WORD == 0 && len - at >= WORD;
+                    assert_eq!(n, if whole { WORD } else { 1 });
+                    next += n;
+                }
+                assert_eq!(next, len);
+
+                let src = Aligned(std::array::from_fn(|i| i as u8 + 1));
+                let mut out = vec![0; len];
+                // SAFETY: start + len < 64, inside `src`.
+                unsafe { copy_from_shared(src.0.as_ptr().add(start), &mut out) };
+                assert_eq!(out, src.0[start..start + len]);
+                let mut dst = Aligned([0; 64]);
+                // SAFETY: start + len < 64, inside `dst`, which only this
+                // thread uses.
+                unsafe { copy_to_shared(dst.0.as_mut_ptr().add(start), &out) };
+                assert_eq!(dst.0[start..start + len], out);
+                assert!(dst.0[..start].iter().all(|&b| b == 0));
+                assert!(dst.0[start + len..].iter().all(|&b| b == 0));
+            }
+        }
+    }
 
     /// A writable map and the pages claimed from it.
     ///
