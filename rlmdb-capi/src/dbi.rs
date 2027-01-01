@@ -22,7 +22,7 @@ use rlmdb::{Comparator, DatabaseFlags, Dbi, Transaction};
 use crate::cmp::{c_function_of, trampoline_for};
 use crate::handles::{bad_txn, prepared_dbi_check, MDB_env, MDB_txn};
 use crate::types::*;
-use crate::write::KeyCopy;
+use crate::write::InputCopy;
 use crate::SUCCESS;
 
 const EINVAL: c_int = libc::EINVAL;
@@ -86,7 +86,7 @@ pub unsafe extern "C" fn mdb_dbi_open(
         // This happens with LMDB 1.0: a key in the main DB ends with the
         // NUL of the name, so the address of the key is a valid name.
         let max_key = t.env().open_env().map_or(0, |e| e.max_key_size());
-        let copy = name.map(|n| KeyCopy::new(n, max_key));
+        let copy = name.map(|n| InputCopy::new(n, max_key));
         let name = name.zip(copy.as_ref()).map(|(n, c)| c.get(n));
         t.with_write(|w| {
             w.create_db_bytes(name, DatabaseFlags::from_bits_retain(flags))

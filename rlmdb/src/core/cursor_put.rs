@@ -611,8 +611,9 @@ impl<'env> RwTxn<'env> {
     /// tree.
     ///
     /// The cursor of `mdb_put` is positioned on its own stack
-    /// ([`RwTxn::seek_key`], [`RwTxn::seek_last`]). Other cursors are
-    /// positioned through the read path.
+    /// ([`RwTxn::seek_key`], [`RwTxn::seek_last`]), and so is every main
+    /// cursor that appends. Other cursors are positioned through the read
+    /// path.
     fn put_position(&mut self, mc: CRef, key: &[u8], db: &Db, flags: u32) -> Result<Pos> {
         if flags & MDB_CURRENT != 0 {
             if !self.cur(mc).is_init() {
@@ -635,7 +636,6 @@ impl<'env> RwTxn<'env> {
             return Ok(Pos::NoRoot);
         }
         let cmp = self.cmp_of(mc);
-        let in_place = self.seeks_in_place(mc);
         let found = if flags & MDB_APPEND != 0 {
             // `None` means an empty tree, see `cursor_last_for_append`.
             // The cursor is before its first slot, so append there.
@@ -643,7 +643,7 @@ impl<'env> RwTxn<'env> {
                 Some(last) => cmp.compare(key, last),
                 None => Ordering::Greater,
             };
-            let ord = if in_place {
+            let ord = if self.appends_in_place(mc) {
                 self.seek_last(mc, db, cmp, order)?
             } else {
                 self.read_op(mc, |txn, c, mx| {
@@ -657,7 +657,7 @@ impl<'env> RwTxn<'env> {
             let w = self.cur_mut(mc);
             w.ki[w.top] = w.ki[w.top].wrapping_add(1);
             false
-        } else if in_place {
+        } else if self.seeks_in_place(mc) {
             self.seek_key(mc, db, cmp, key)?
         } else {
             let dcmp = if self.cur(mc).is_sub() {

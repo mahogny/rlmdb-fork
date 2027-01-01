@@ -351,6 +351,28 @@ fn diff10_dupfixed_1byte_script() {
     }
 }
 
+/// [`differential::cursor_append_script`] at every page size. With small
+/// pages the tree is deep and almost every append splits a page.
+#[test]
+fn diff10_cursor_appends() {
+    for ps in interop::scope::page_sizes(
+        "diff10_cursor_appends",
+        [256, 512].into_iter().chain(PAGE_SIZES),
+    ) {
+        for (flags, n, dups) in [
+            (0, 1500, 1),
+            (MDB_DUPSORT, 500, 4),
+            (MDB_DUPSORT, 4, 400),
+            (MDB_DUPSORT | MDB_DUPFIXED, 4, 400),
+        ] {
+            let p = Profile::new(flags, 0);
+            let ops = differential::cursor_append_script(n, dups);
+            let r = differential::run_round(&C10::new(ps), &p, 2, Ops::List(ops), "append");
+            assert_eq!(r, Round::Same, "page size {ps}, {flags:#x}, {dups} per key");
+        }
+    }
+}
+
 /// A `P_LEAF2` page whose stored `mp_upper` wraps.
 ///
 /// With 64 KiB pages a key of 1.0's largest size (32,698 bytes) leaves

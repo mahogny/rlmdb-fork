@@ -45,8 +45,10 @@
 //! LMDB 0.9 (32 KiB), whichever is larger.
 //!
 //! For an LMDB 0.9 environment the limits are what they always were:
-//! 511 bytes, 16 KiB and 32 KiB. Its keys are copied to the stack. The
-//! longer keys of 1.0 environments are copied to the heap.
+//! 511 bytes, 16 KiB and 32 KiB.
+//!
+//! A small key or value is copied to the stack, a longer one to the heap
+//! (`InputCopy`).
 
 use std::os::raw::{c_char, c_int, c_uint};
 
@@ -113,12 +115,6 @@ impl CopyLimits {
             multiple: page,
         }
     }
-
-    /// Copies `data` out of the caller's memory if it could live inline
-    /// in a leaf page. Returns `None` for larger data.
-    fn copy_data(&self, data: &[u8]) -> Option<Vec<u8>> {
-        (data.len() <= self.data).then(|| data.to_vec())
-    }
 }
 
 /// Makes C's `TXN_DBI_EXIST(txn, dbi, DB_USRVALID)` check for a read-only
@@ -140,48 +136,50 @@ fn user_dbi_exists(txn: &MDB_txn, dbi: MDB_dbi) -> bool {
     .is_ok()
 }
 
-/// A key copied out of the caller's memory. See "Copies of keys and data"
-/// in the module documentation.
+/// The size up to which an [`InputCopy`] needs no allocation. Most keys and
+/// many values are smaller.
+const SMALL_INPUT: usize = 64;
+
+/// A key or data copied out of the caller's memory. See "Copies of keys and
+/// data" in the module documentation.
 ///
-/// * A key of up to `MDB_MAXKEYSIZE` (511) bytes, the limit of LMDB 0.9,
-///   is copied to the stack.
-/// * A longer key, up to the limit of the environment, is copied to the
-///   heap. The limit of LMDB 1.0 is larger than 511.
-/// * A key above that limit is not copied. The core refuses it before it
-///   changes anything.
-pub(crate) struct KeyCopy {
-    buf: [u8; MDB_MAXKEYSIZE],
+/// Every put makes two of these, so a small input is copied to the stack.
+/// The buffer there is small too, because it is cleared first.
+pub(crate) struct InputCopy {
+    buf: [u8; SMALL_INPUT],
+    /// The length of the copy in `buf`, or `usize::MAX` if it is not there.
     len: usize,
-    /// The copy of a key longer than `buf`. Otherwise it is empty and has
-    /// no allocation.
-    long: Vec<u8>,
+    /// The copy of an input longer than `buf`.
+    long: Option<Box<[u8]>>,
 }
 
-impl KeyCopy {
-    /// Copies `key` if it is at most `max_key` bytes long.
-    pub(crate) fn new(key: &[u8], max_key: usize) -> KeyCopy {
-        let mut k = KeyCopy {
-            buf: [0; MDB_MAXKEYSIZE],
+impl InputCopy {
+    /// Copies `input` if it is at most `limit` bytes long.
+    #[inline]
+    pub(crate) fn new(input: &[u8], limit: usize) -> InputCopy {
+        let mut copy = InputCopy {
+            buf: [0; SMALL_INPUT],
             len: usize::MAX,
-            long: Vec::new(),
+            long: None,
         };
-        if let Some(dst) = k.buf.get_mut(..key.len()) {
-            dst.copy_from_slice(key);
-            k.len = key.len();
-        } else if key.len() <= max_key {
-            k.long = key.to_vec();
+        if input.len() <= limit {
+            if let Some(dst) = copy.buf.get_mut(..input.len()) {
+                dst.copy_from_slice(input);
+                copy.len = input.len();
+            } else {
+                copy.long = Some(input.into());
+            }
         }
-        k
+        copy
     }
 
-    /// Returns the key to pass on. That is the copy, or `original` if the
-    /// key was too long to copy.
+    /// Returns the input to pass on. That is the copy, or `original` if the
+    /// input was too long to copy.
+    #[inline]
     pub(crate) fn get<'a>(&'a self, original: &'a [u8]) -> &'a [u8] {
         match self.buf.get(..self.len) {
-            Some(k) => k,
-            // Only keys longer than `buf` are copied there.
-            None if !self.long.is_empty() => &self.long,
-            None => original,
+            Some(copy) => copy,
+            None => self.long.as_deref().unwrap_or(original),
         }
     }
 }
@@ -369,7 +367,7 @@ pub unsafe extern "C" fn mdb_put(
         (Ok(k), v) => (k, v),
         (Err(code), _) => return code,
     };
-    let key_copy = KeyCopy::new(key_in, limits.key);
+    let key_copy = InputCopy::new(key_in, limits.key);
     let k = key_copy.get(key_in);
     let db = Dbi::from_raw(dbi);
     let wflags = WriteFlags::from_bits_retain(flags);
@@ -383,8 +381,8 @@ pub unsafe extern "C" fn mdb_put(
         }
         // SAFETY: data points to a valid value (lmdb.h).
         let d = unsafe { put_data_input(data) }?;
-        let d_copy = limits.copy_data(d);
-        let result = w.put(db, k, d_copy.as_deref().unwrap_or(d), wflags);
+        let d_copy = InputCopy::new(d, limits.data);
+        let result = w.put(db, k, d_copy.get(d), wflags);
         // SAFETY: data is writable (lmdb.h).
         unsafe { put_result(w, db, k, flags, data, result) }
     }))
@@ -431,7 +429,7 @@ pub unsafe extern "C" fn mdb_del(
         Err(code) => return code,
     };
     let limits = CopyLimits::of(t.env());
-    let key_copy = KeyCopy::new(key_in, limits.key);
+    let key_copy = InputCopy::new(key_in, limits.key);
     let db = Dbi::from_raw(dbi);
     code(t.with_write(|w| {
         // Without MDB_DUPSORT, C drops `data` unread, after its handle and
@@ -445,8 +443,9 @@ pub unsafe extern "C" fn mdb_del(
         } else {
             None
         };
-        let data_copy = data_in.and_then(|d| limits.copy_data(d));
-        match w.del(db, key_copy.get(key_in), data_copy.as_deref().or(data_in)) {
+        let data_copy = data_in.map(|d| InputCopy::new(d, limits.data));
+        let data = data_in.zip(data_copy.as_ref()).map(|(d, c)| c.get(d));
+        match w.del(db, key_copy.get(key_in), data) {
             Ok(true) => Ok(()),
             Ok(false) => Err(MdbError::NotFound.to_err_code()),
             Err(e) => Err(e.to_err_code()),
@@ -512,7 +511,7 @@ pub unsafe extern "C" fn mdb_cursor_put(
         (Ok(k), v) => (k, v),
         (Err(code), _) => return code,
     };
-    let key_copy = KeyCopy::new(key_in, limits.key);
+    let key_copy = InputCopy::new(key_in, limits.key);
     let k = key_copy.get(key_in);
     let wflags = WriteFlags::from_bits_retain(flags);
     code(c.with_cursor(|access| {
@@ -578,8 +577,8 @@ pub unsafe extern "C" fn mdb_cursor_put(
         }
         // SAFETY: data points to a valid value (lmdb.h).
         let d = unsafe { put_data_input(data) }?;
-        let d_copy = limits.copy_data(d);
-        let result = w.cursor_put(id, k, d_copy.as_deref().unwrap_or(d), wflags);
+        let d_copy = InputCopy::new(d, limits.data);
+        let result = w.cursor_put(id, k, d_copy.get(d), wflags);
         // SAFETY: data is writable (lmdb.h).
         unsafe { put_result(w, db, k, flags, data, result) }
     }))

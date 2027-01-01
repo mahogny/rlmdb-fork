@@ -342,6 +342,26 @@ fn diff_dupfixed_1byte_script() {
     assert_eq!(run_round(c, &p, 2, Ops::List(ops), "1byte"), Round::Same);
 }
 
+/// [`differential::cursor_append_script`]: bulk loads through cursors, with
+/// one item, a few items and many items per key.
+#[test]
+fn diff_cursor_appends() {
+    let c = require_c!();
+    for (flags, n, dups) in [
+        (0, 4000, 1),
+        (MDB_DUPSORT, 1500, 1),
+        (MDB_DUPSORT, 1000, 4),
+        (MDB_DUPSORT, 6, 900),
+        (MDB_DUPSORT | MDB_DUPFIXED, 1000, 4),
+        (MDB_DUPSORT | MDB_DUPFIXED, 6, 900),
+    ] {
+        let p = Profile::new(flags, 0);
+        let ops = differential::cursor_append_script(n, dups);
+        let r = run_round(c, &p, 2, Ops::List(ops), "append");
+        assert_eq!(r, Round::Same, "flags {flags:#x}, {dups} items per key");
+    }
+}
+
 /// The 0.9 side of `diff10_dupfixed_1byte_upper_wraps` in
 /// `interop/tests/write_differential10.rs`. There the stored `mp_upper` of
 /// a `P_LEAF2` page wraps past 2^16, and C's 16-bit `SIZELEFT` stays

@@ -1346,6 +1346,23 @@ impl<'env> RwTxn<'env> {
             && s.x.as_ref().is_none_or(|x| x.c.snum == 0 && !x.c.subp)
     }
 
+    /// Whether `mc` can be put on the last item of its tree on its own
+    /// stack ([`RwTxn::seek_last`]). That holds for every main cursor.
+    ///
+    /// A cursor that has a position can do this too, unlike in
+    /// [`RwTxn::seeks_in_place`]. `mdb_cursor_last` starts at the root
+    /// whatever the position is. On the way down it only saves the lookup of
+    /// a page that the cursor already has on its stack. [`descend`] finds
+    /// that page through the slot of its level, which is as cheap.
+    ///
+    /// This matters for a bulk load, where one cursor appends item after
+    /// item. Through the read path each append was four times as slow as
+    /// C's.
+    #[inline]
+    pub(crate) fn appends_in_place(&self, mc: CRef) -> bool {
+        !mc.sub && matches!(self.cur(mc).db, DbRef::Txn(_))
+    }
+
     /// The `reset_sub` that `cursor_set` and `cursor_last` begin with, for
     /// a cursor that [`RwTxn::seeks_in_place`]. Afterwards the sub-cursor
     /// is no longer on an item. The read path stores the rest of the state

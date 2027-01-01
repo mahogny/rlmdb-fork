@@ -696,6 +696,60 @@ pub fn dupfixed_1byte_puts(key: &[u8], n: u8) -> Vec<String> {
     (0..n).map(|v| format!("p:{k}:{}:0", hex(&[v]))).collect()
 }
 
+/// A script of `n` appends in key order through two cursors that already
+/// have a position, for [`Ops::List`]. `dups` is the number of items per
+/// key, which is above 1 only for an `MDB_DUPSORT` DB.
+///
+/// The random ops append too, but almost always a key that is refused. Here
+/// every append succeeds, so each one starts at the leaf where the last one
+/// ended, or just after a split.
+///
+/// In between, these ops change where the cursors are or what the last leaf
+/// holds:
+///
+/// * steps, and moves to the first and the last item,
+/// * deletes of the last item, with the cursor or by key,
+/// * appends of a key that is too small, which fail,
+/// * nested transactions, one committed and one aborted,
+/// * puts of `mdb_put`, which has a cursor of its own.
+pub fn cursor_append_script(n: usize, dups: usize) -> Vec<String> {
+    let key = |i: usize| hex(format!("k{i:06}").as_bytes());
+    let item = |j: usize| hex(format!("item{j:04}").as_bytes());
+    let mut ops = Vec::new();
+    let mut nested = false;
+    for i in 0..n {
+        let c = (i / 7) % 2;
+        ops.push(format!("cp:{c}:{}:{}:{MDB_APPEND}", key(i), item(0)));
+        for j in 1..dups {
+            let c = if j % 5 == 4 { 1 - c } else { c };
+            ops.push(format!("cp:{c}:{}:{}:{MDB_APPENDDUP}", key(i), item(j)));
+        }
+        match i % 97 {
+            5 => ops.push(format!("g:{c}:{MDB_PREV}")),
+            13 => ops.push(format!("g:{}:{MDB_FIRST}", 1 - c)),
+            21 => ops.push(format!("g:{c}:{MDB_LAST}")),
+            34 => ops.push(format!("g:{c}:{MDB_NEXT}")),
+            45 => ops.push(format!("cd:{c}:0")),
+            56 => ops.push(format!("d:{}", key(i))),
+            67 => ops.push(format!("cp:{c}:{}:{}:{MDB_APPEND}", key(i / 2), item(0))),
+            78 => ops.push(format!("p:{}78:{}:0", key(i), item(0))),
+            89 if nested => {
+                ops.push(if i % 2 == 0 { "nc" } else { "na" }.into());
+                nested = false;
+            }
+            90 => {
+                ops.push("nb".into());
+                nested = true;
+            }
+            _ => {}
+        }
+    }
+    if nested {
+        ops.push("nc".into());
+    }
+    ops
+}
+
 /// A script of `MDB_CURRENT` puts that replace the only item of a key
 /// with items around the largest that fits a node with the key. It is for
 /// [`Ops::List`] with two cursors and an `MDB_DUPSORT` DB.
