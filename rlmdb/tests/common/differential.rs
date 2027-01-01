@@ -1747,6 +1747,27 @@ impl Driver<'_> {
             }
         }
         if cl != rl {
+            let prev = self.prev.as_ref().map(|(_, l)| l.as_str());
+            if let Some(left) = left_behind(&op, prev, &cl, &rl) {
+                // KNOWN_C_BUGS.md row 101: C left these cursors on the page
+                // that their item was moved away from. Put them where those
+                // of Rust are, which is correct.
+                for n in left {
+                    if let Some((k, d)) = item_of(&rl, n) {
+                        self.heal.push_back(if self.dupsort {
+                            format!("g:{n}:{MDB_GET_BOTH}:{k}:{d}")
+                        } else {
+                            format!("g:{n}:{MDB_SET}:{k}")
+                        });
+                    }
+                }
+                eprintln!("NOTE: {tag}: cursor left behind in C at step {i} (known bug, row 101)");
+                self.prev = Some((op, rl));
+                self.i += 1;
+                return true;
+            }
+        }
+        if cl != rl {
             if known_c_bug(&op, &cl, &rl) {
                 // The result of C came from an unchecked node read. The
                 // states agree only if C changed nothing.
@@ -2483,6 +2504,36 @@ fn stale_subcursors(op: &str, cl: &str, rl: &str) -> Option<Vec<usize>> {
         stale.push(n);
     }
     (!stale.is_empty()).then_some(stale)
+}
+
+/// `KNOWN_C_BUGS.md` row 101. A failed search left cursors past the last
+/// item of a leaf, where they are on no item. A delete (`d`, `cd`) then moved
+/// that item to the next leaf. Rust moves the cursors along, and they are
+/// then before the next item. C leaves them on no item.
+///
+/// Returns the cursors that differ only that way, if every difference is of
+/// that kind. `prev` is the agreed output of the step before.
+fn left_behind(op: &str, prev: Option<&str>, cl: &str, rl: &str) -> Option<Vec<usize>> {
+    if !(op.starts_with("cd:") || op.starts_with("d:")) {
+        return None;
+    }
+    let parts = |l| str::split(l, " | ").collect::<Vec<&str>>();
+    let (before, c_parts, r_parts) = (parts(prev?), parts(cl), parts(rl));
+    if c_parts.len() != r_parts.len() || c_parts[0] != r_parts[0] {
+        return None;
+    }
+    let mut left = Vec::new();
+    for n in (1..c_parts.len()).filter(|&n| c_parts[n] != r_parts[n]) {
+        let on_no_item = |p: &str| p.contains(" rc=-30798 ");
+        if !before.get(n).is_some_and(|p| on_no_item(p))
+            || !on_no_item(c_parts[n])
+            || !r_parts[n].contains(" rc=0 ")
+        {
+            return None;
+        }
+        left.push(n - 1);
+    }
+    (!left.is_empty()).then_some(left)
 }
 
 /// `KNOWN_C_BUGS.md` row 28. The cursor of C kept a `C_EOF` from an

@@ -1214,6 +1214,9 @@ and returns `EINVAL`. rlmdb does not port C 1.0's bugs with the flag:
   newest txnid first. C 1.0 leaves the older txnid to the processes that
   waited, and their next commit overwrites the latest one
   ([row 70](../KNOWN_C_BUGS.md#row-70)).
+* **A write transaction that does not commit.** If it has written pages,
+  the previous snapshot is the latest one afterwards. C 1.0 leaves the
+  latest snapshot damaged ([row 102](../KNOWN_C_BUGS.md#row-102)).
 * **`mdb_env_rollback` while the flag lasts.** rlmdb does C's rollback
   and then ends the flag. The data file and `mti_txnid` are C's, and the
   handle reports the snapshot that is now the newest. C 1.0 keeps the

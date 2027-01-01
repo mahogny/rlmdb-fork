@@ -112,6 +112,21 @@ bitflags::bitflags! {
         /// An empty commit, an abort and a failed commit keep the flag. A
         /// read-only environment keeps it until it is closed.
         ///
+        /// # A write transaction that does not commit
+        ///
+        /// A write transaction takes its pages from those that are free in
+        /// the previous snapshot. The latest snapshot may use them. So the
+        /// latest snapshot is given up when the transaction first writes to
+        /// the data file. That happens before the commit if the transaction
+        /// is large, if it is prepared
+        /// ([`RwTxn::prepare`](crate::RwTxn::prepare)), or with
+        /// [`WRITE_MAP`](Self::WRITE_MAP).
+        ///
+        /// If such a transaction aborts, the previous snapshot is the latest
+        /// one from then on. In C the file is left with a damaged snapshot
+        /// (`KNOWN_C_BUGS.md` row 102). To keep the latest snapshot for
+        /// sure, copy the file before you write.
+        ///
         /// # Transaction IDs and rollback
         ///
         /// While the flag lasts, the environment reports the txnid of the

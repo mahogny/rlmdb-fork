@@ -293,7 +293,9 @@ impl Drop for WriterLock<'_> {
     fn drop(&mut self) {
         if let Some(lock) = self.shared {
             // The transaction did not commit, or the handle would not have
-            // the older snapshot any more. See `RwTxn::begin`.
+            // the older snapshot any more. If the transaction gave the
+            // newest snapshot up, the older one is the newest now. See
+            // `RwTxn::give_up_newest`.
             if self.env.exclusive_prev_txnid().is_some() {
                 if let Ok(newest) = self.env.newest_meta() {
                     lock.set_txnid(newest.txnid);
@@ -393,13 +395,6 @@ impl<'env> RwTxn<'env> {
         let (last, meta) = match env.lock_region() {
             Some(l) => {
                 let t = env.current_txnid(l);
-                if env.exclusive_prev_txnid().is_some() {
-                    // From here on, pages of the newest snapshot may be
-                    // overwritten, so nobody may start from it. If the
-                    // transaction does not commit, the writer lock puts the
-                    // newest txnid back.
-                    l.set_txnid(t);
-                }
                 (t, env.read_meta((t & 1) as usize)?)
             }
             None => {
@@ -626,7 +621,22 @@ impl<'env> RwTxn<'env> {
     /// Every other handle is still looked up, also one registered before
     /// the child began. Its database may have been deleted by another
     /// process. Row 19 says what remains of the difference to C.
+    ///
+    /// # What is left open
+    ///
+    /// * The handle of a database that this transaction created (`DB_NEW`),
+    ///   if it is open for every transaction. A reader opened it from an
+    ///   older snapshot, and may be using it.
+    /// * Every handle, if the thread is panicking. The lookup would call the
+    ///   comparison function of the main DB, which may be what panicked. A
+    ///   second panic would abort the process.
+    ///
+    /// Such a handle does no harm. An open looks its database up
+    /// ([`TxnCore::look_up_registered`]).
     pub(crate) fn close_vanished_handles(&mut self, main: Db, parent: Option<&[TxnDb]>) {
+        if std::thread::panicking() {
+            return;
+        }
         let registry = &self.core.env.dbis;
         let candidates: Vec<usize> = self
             .core
@@ -637,7 +647,7 @@ impl<'env> RwTxn<'env> {
             .skip(CORE_DBS as usize)
             .filter(|(i, e)| {
                 e.state & DB_VALID != 0
-                    && (e.state & DB_NEW == 0 || registry.is_published(*i))
+                    && e.state & DB_NEW == 0
                     && e.seq == registry.seq_of(*i)
                     && !parent
                         .and_then(|p| p.get(*i))
@@ -873,6 +883,7 @@ impl<'env> RwTxn<'env> {
             name: Some(name.into()),
             flags: (u32::from(db.flags) & PERSISTENT_FLAGS) as u16,
             valid: state & DB_NEW == 0,
+            created_by: self.core.txnid,
             custom_cmp: None,
             custom_dcmp: None,
         };

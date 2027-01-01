@@ -1122,6 +1122,47 @@ fn dumps_back_to_back_commit_one_by_one() {
     assert!(same_pages(&data(&whole), &data(&src)));
 }
 
+/// Input that panics at its end.
+struct PanicsAtTheEnd<'a>(&'a [u8]);
+
+impl Read for PanicsAtTheEnd<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        assert!(!self.0.is_empty(), "the input panics");
+        self.0.read(buf)
+    }
+}
+
+/// The input panics after a whole dump and a part of the next one. The
+/// snapshot of the first dump is loaded then, as after an error. The next
+/// commit builds on it.
+#[test]
+fn a_panic_of_the_input_keeps_what_was_loaded() {
+    let dir = tmp();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let env = v10(4096).open(&src).unwrap();
+    let dbs = create_dbs(&env);
+    let mut rng = Rng(52);
+    work(&env, &dbs, &mut rng, 30);
+    let base = copy(&env, dir.path(), "base");
+    let t0 = last_txnid(&env);
+    work(&env, &dbs, &mut rng, 2);
+    let (t1, at_t1) = (last_txnid(&env), contents(&env));
+    let mut input = dump(&env, t0);
+    // The meta pages of a dump are written when the next one begins.
+    input.extend_from_within(..3 * 4096 + 8);
+    drop(env);
+
+    let mut env = reopen(&base);
+    let load = std::panic::AssertUnwindSafe(|| env.incr_load(PanicsAtTheEnd(&input)));
+    assert!(std::panic::catch_unwind(load).is_err());
+    assert_eq!(last_txnid(&env), t1);
+    let txn = env.begin_ro_txn().unwrap();
+    assert_eq!(txn.id(), t1);
+    drop(txn);
+    assert!(contents(&env) == at_t1);
+}
+
 /// `PREV_SNAPSHOT`, with a lock file and without.
 ///
 /// * The dump is one of the previous snapshot, without a meta page or page

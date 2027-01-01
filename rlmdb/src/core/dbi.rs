@@ -105,6 +105,9 @@ pub(crate) struct DbiSlot {
     /// `MDB_VALID`. A slot reserved by a write transaction for a database it
     /// created stays invalid for other transactions until the commit.
     pub(crate) valid: bool,
+    /// The txnid of the write transaction that created the database, while
+    /// `valid` is unset.
+    pub(crate) created_by: u64,
     /// Key comparator installed with `set_compare`.
     pub(crate) custom_cmp: Option<CmpFn>,
     /// Data comparator installed with `set_dupsort`.
@@ -239,9 +242,30 @@ impl DbiRegistry {
         self.reservations().clear();
     }
 
-    /// Whether slot `i` is open for every transaction ([`DbiSlot::valid`]).
-    pub(crate) fn is_published(&self, i: usize) -> bool {
-        self.read().get(i).is_some_and(|s| s.valid)
+    /// Whether database `name` has a handle.
+    pub(crate) fn is_open(&self, name: &[u8]) -> bool {
+        self.read().iter().any(|s| s.name.as_deref() == Some(name))
+    }
+
+    /// Opens slot `i` for every transaction, for a reader with the snapshot
+    /// `txnid`, if that snapshot has the database of the slot. Returns
+    /// whether it does.
+    ///
+    /// A commit publishes its txnid first and its handles after that
+    /// ([`DbiRegistry::finish_new`]). A reader that begins in between finds
+    /// the database in its snapshot, and the handle not open yet.
+    fn publish_committed(&self, i: usize, seq: u32, txnid: u64) -> bool {
+        let mut slots = self.write();
+        let Some(slot) = slots.get_mut(i).filter(|s| s.name.is_some()) else {
+            return false;
+        };
+        if self.seq(i) != seq {
+            return false;
+        }
+        if !slot.valid && txnid >= slot.created_by {
+            slot.valid = true;
+        }
+        slot.valid
     }
 
     /// `mdb_dbis_update` for one `DB_NEW` slot: publish it with `flags`
@@ -356,13 +380,18 @@ impl DbiRegistry {
     }
 
     /// [`DbiRegistry::reopen`] for a handle that the parent has no view of.
-    /// It does nothing if the database is open in any slot.
+    ///
+    /// If the database is open in any slot, that handle stays. It gets the
+    /// comparison functions of the old one. Without them, later writes
+    /// would put keys in the wrong order.
     pub(crate) fn reopen_unused(&self, i: usize, slot: DbiSlot) {
         let mut slots = self.write();
-        if slots
-            .iter()
-            .any(|s| s.name.is_some() && s.name == slot.name)
-        {
+        let open = slots
+            .iter_mut()
+            .find(|s| s.name.is_some() && s.name == slot.name);
+        if let Some(open) = open {
+            open.custom_cmp = open.custom_cmp.or(slot.custom_cmp);
+            open.custom_dcmp = open.custom_dcmp.or(slot.custom_dcmp);
             return;
         }
         if let Some(dst) = slots.get_mut(i).filter(|s| s.name.is_none()) {
@@ -775,6 +804,7 @@ impl TxnCore<'_> {
         let Some(name) = name else {
             return Ok(Dbi::MAIN);
         };
+        let given = name;
         let key = db_name_key(self.layout, name)?;
         let name: &[u8] = &key;
         let registry = &self.env.dbis;
@@ -786,8 +816,15 @@ impl TxnCore<'_> {
                 let adopted = self.adopt_registration(&slots, i, name)?;
                 drop(slots);
                 if let Adopted::Look { view, published } = adopted {
-                    if !self.look_up_registered(i, name, view, published)? {
-                        return Err(MdbError::NotFound.into());
+                    match self.look_up_registered(i, name, view, published) {
+                        Ok(true) => {}
+                        Ok(false) => return Err(MdbError::NotFound.into()),
+                        // Another thread closed the handle during the
+                        // lookup. Start over with the slot as it is now.
+                        Err(_) if !published && registry.seq_of(i) != view.seq => {
+                            return self.open_db(Some(given));
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 return Ok(Dbi(i as u32));
@@ -820,6 +857,7 @@ impl TxnCore<'_> {
             name: Some(name.into()),
             flags: (u32::from(db.flags) & PERSISTENT_FLAGS) as u16,
             valid: true,
+            created_by: 0,
             custom_cmp: None,
             custom_dcmp: None,
         };
@@ -975,6 +1013,7 @@ impl TxnCore<'_> {
             name: Some(name.into()),
             flags: (u32::from(e.db.flags) & PERSISTENT_FLAGS) as u16,
             valid: e.state & DB_NEW == 0,
+            created_by: self.txnid,
             custom_cmp: None,
             custom_dcmp: None,
         };
@@ -1060,9 +1099,11 @@ impl TxnCore<'_> {
     /// was only open for an old snapshot (`KNOWN_C_BUGS.md` row 99).
     ///
     /// `published` is unset while the writer that created the database has
-    /// not committed. Another transaction can only know a database of that
-    /// name from before. It has other contents, so the handle cannot stand
-    /// for both, and the result is `MDB_BAD_DBI`.
+    /// not committed. Another transaction can then only know a database of
+    /// that name from before. It has other contents, so the handle cannot
+    /// stand for both, and the result is `MDB_BAD_DBI`. If the writer
+    /// committed just now, the handle is opened for everyone here
+    /// ([`DbiRegistry::publish_committed`]).
     ///
     /// The record can have other flags than the handle, if another process
     /// created the database again. As in C, the handle is returned and its
@@ -1080,7 +1121,7 @@ impl TxnCore<'_> {
             Err(e) if e.not_found() => return Ok(false),
             Err(e) => return Err(e),
         };
-        if !published {
+        if !published && !self.env.dbis.publish_committed(i, view.seq, self.txnid) {
             return Err(MdbError::BadDbi.into());
         }
         let mut dbs = self.dbs.borrow_mut();

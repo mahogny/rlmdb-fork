@@ -297,6 +297,17 @@ pub fn getpid() -> i32 {
     std::process::id() as i32
 }
 
+/// Not needed on Windows, see [`thread_has_ended`]. Always 0.
+pub fn kernel_thread_id() -> u64 {
+    0
+}
+
+/// Not needed on Windows, where a mutex can be closed while a thread of this
+/// process holds it. Always `false`.
+pub fn thread_has_ended(_id: u64) -> bool {
+    false
+}
+
 /// The id of the calling thread (`GetCurrentThreadId()`), as stored in the
 /// `DWORD` `mr_tid`. It is only used for diagnostics such as
 /// `mdb_reader_list`.

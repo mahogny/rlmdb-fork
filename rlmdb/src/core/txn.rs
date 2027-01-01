@@ -203,6 +203,10 @@ pub(crate) struct TxnCore<'env> {
     /// children allocated so far. It is part of [`TxnCore::walk_limit`] and
     /// [`TxnCore::page_limit`].
     pub(crate) allocations: u64,
+    /// The number of nodes that the transaction and its committed children
+    /// moved to a neighbour page, to balance the tree. It is part of
+    /// [`TxnCore::walk_limit`].
+    pub(crate) node_moves: u64,
 }
 
 /// Where `mdb_page_get` finds a page of a write transaction, and at which
@@ -233,6 +237,7 @@ impl<'env> TxnCore<'env> {
             parents: Vec::new(),
             held_slots: Vec::new(),
             allocations: 0,
+            node_moves: 0,
         }
     }
 
@@ -308,8 +313,10 @@ impl<'env> TxnCore<'env> {
     /// bound the length, because a damaged meta page can claim any number
     /// of pages.
     pub(crate) fn run_written_or_in_file(&self, pgno: u64, pages: u64) -> bool {
-        if self.dirty_buf(pgno).is_some() {
-            return true;
+        if let Some(buf) = self.dirty_buf(pgno) {
+            // A written run is one buffer of its full length. A damaged
+            // reference can name a page that is now something else.
+            return (buf.len() / self.page_size) as u64 >= pages;
         }
         pgno.checked_add(pages)
             .and_then(|end| end.checked_mul(self.page_size as u64))
@@ -319,11 +326,15 @@ impl<'env> TxnCore<'env> {
     /// How many leaf pages a cursor may step onto in one direction before
     /// its walk counts as a walk over a damaged tree ([`Walk`]).
     ///
-    /// The limit is the number of pages of the snapshot, plus the pages
-    /// that a write transaction allocated. Each of those may put a leaf
-    /// ahead of a walking cursor again. No sound tree has more leaves than
-    /// the snapshot has pages. A damaged tree overshoots the limit by
-    /// powers of the fan-out.
+    /// The limit is the sum of these:
+    ///
+    /// * The number of pages of the snapshot. No sound tree has more leaves.
+    /// * The pages that a write transaction allocated. Each may put a leaf
+    ///   ahead of a walking cursor again.
+    /// * The nodes that it moved between neighbour pages. A cursor moves
+    ///   along with its node, and may then step onto the same page again.
+    ///
+    /// A damaged tree overshoots the limit by powers of the fan-out.
     ///
     /// This is the quick form, for every step. It trusts the page count of
     /// the meta page. [`TxnCore::walk_too_long`] also checks the size of the
@@ -332,7 +343,9 @@ impl<'env> TxnCore<'env> {
     /// [`Walk`]: crate::core::cursor::Walk
     #[inline]
     pub(crate) fn walk_limit(&self) -> u64 {
-        self.next_pgno.saturating_add(self.allocations)
+        self.next_pgno
+            .saturating_add(self.allocations)
+            .saturating_add(self.node_moves)
     }
 
     /// Whether a walk that made `steps` steps is over a damaged tree.
@@ -350,7 +363,8 @@ impl<'env> TxnCore<'env> {
 
     #[cold]
     fn past_file(&self, steps: u64) -> bool {
-        steps >= self.page_limit().saturating_add(self.allocations)
+        let more = self.allocations.saturating_add(self.node_moves);
+        steps >= self.page_limit().saturating_add(more)
     }
 
     /// The most pages that the trees of this snapshot can have together.
@@ -824,7 +838,7 @@ impl<'env> RoTxn<'env> {
             },
             ReaderTable::Local(shared) => ReaderSlot::Local {
                 shared,
-                slot: shared.readers.acquire(),
+                slot: shared.readers.acquire(env.id()),
             },
         };
         // Built before the snapshot is taken so that Drop releases the slot

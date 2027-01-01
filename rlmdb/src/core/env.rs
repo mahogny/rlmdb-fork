@@ -556,13 +556,15 @@ impl Drop for Environment {
     /// The writer mutex of a leaked write transaction is given up in every
     /// case (`LockRegion::abandon_writer`). Without a lock file, that is the
     /// writer lock that the handles of the file share
-    /// (`LocalShared::abandon_writer`).
+    /// (`LocalShared::abandon_writer`). Leaked read transactions are given up
+    /// too. With a lock file, the close of the lock file does that.
     fn drop(&mut self) {
         if self.lock_region().is_some_and(LockRegion::abandon_writer) {
             self.registration.leak();
         }
         if let Some(local) = self.local_shared() {
             local.abandon_writer(self.id);
+            local.readers.abandon(self.id);
         }
         if !self.has_prev_snapshot() {
             return;
@@ -954,9 +956,9 @@ impl Environment {
     /// `mti_txnid`. C stores the older txnid there, and the waiting process
     /// overwrites the newest commit (`KNOWN_C_BUGS.md` row 70).
     ///
-    /// While a write transaction of such a handle runs, `mti_txnid` is the
-    /// older one (`RwTxn::begin`). The transaction may overwrite pages of the
-    /// newest snapshot, which it is about to replace.
+    /// The first write transaction that writes pages gives the newest snapshot
+    /// up (`RwTxn::give_up_newest`). `mti_txnid` is the older one from then
+    /// on.
     pub(crate) fn current_txnid(&self, lock: &LockRegion) -> u64 {
         match self.prev_txnid.load(Ordering::SeqCst) {
             NO_TXNID => lock.txnid(),
@@ -1290,8 +1292,16 @@ impl Environment {
         txn.open_db(name)
     }
 
-    /// `mdb_dbi_close`: forget a handle. Later use of it in any transaction
-    /// fails with `MdbError::BadDbi`.
+    /// `mdb_dbi_close`: forget a handle.
+    ///
+    /// Do not use the handle after that. What a use does depends on the
+    /// transaction:
+    ///
+    /// * If the transaction used the handle before the close, it fails with
+    ///   `MdbError::BadDbi`.
+    /// * In any other transaction it fails with `EINVAL`.
+    /// * The next database that is opened can get the same handle. The old
+    ///   handle then names that database.
     pub fn close_db(&self, db: Dbi) {
         self.dbis.close(db)
     }

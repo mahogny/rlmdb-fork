@@ -194,6 +194,8 @@ pub(crate) struct LockRegion {
     close_readers: AtomicU32,
     /// Whether this handle holds the writer mutex.
     writer_held: AtomicBool,
+    /// The thread that holds it ([`os::kernel_thread_id`]).
+    writer_thread: AtomicU64,
 }
 
 impl LockRegion {
@@ -408,6 +410,7 @@ impl LockRegion {
             live_reader: Mutex::new(false),
             close_readers: AtomicU32::new(0),
             writer_held: AtomicBool::new(false),
+            writer_thread: AtomicU64::new(0),
         })))
     }
 
@@ -486,9 +489,14 @@ impl LockRegion {
     /// 3. It marks the mutex consistent.
     pub(crate) fn lock_writer(&self, newest_txnid: impl FnOnce() -> Result<u64>) -> Result<()> {
         let m = &self.locks().wmutex;
+        let hold = || {
+            self.writer_thread
+                .store(os::kernel_thread_id(), Ordering::Relaxed);
+            self.writer_held.store(true, Ordering::Relaxed);
+        };
         match m.lock()? {
             LockStatus::Acquired => {
-                self.writer_held.store(true, Ordering::Relaxed);
+                hold();
                 Ok(())
             }
             LockStatus::OwnerDied => {
@@ -500,7 +508,7 @@ impl LockRegion {
                     let _ = m.unlock();
                     return Err(e);
                 }
-                self.writer_held.store(true, Ordering::Relaxed);
+                hold();
                 Ok(())
             }
         }
@@ -524,9 +532,10 @@ impl LockRegion {
     /// That thread also has the mutex in its list of robust mutexes. The
     /// C library and the kernel follow that list, so the memory must stay.
     /// If the thread has ended, its list is gone too. The mutex then reports
-    /// that its owner died, and is released like that.
+    /// that its owner died, and is released like that. Another process may
+    /// have repaired and locked it since. It is then not ours any more.
     ///
-    /// On another thread the mapping and the descriptor are therefore
+    /// If the thread still runs, the mapping and the descriptor are therefore
     /// leaked. The descriptor keeps the record locks of this process. This
     /// returns `true` then. The caller must see to it that this process
     /// does not open the lock file again.
@@ -536,7 +545,8 @@ impl LockRegion {
         }
         let wmutex = &self.locks().wmutex;
         let unlocked = wmutex.unlock().is_ok() || wmutex.release_if_owner_died();
-        if unlocked || self.layout.objects != LockObjects::PthreadMutexes {
+        let ended = || os::thread_has_ended(self.writer_thread.load(Ordering::Relaxed));
+        if unlocked || self.layout.objects != LockObjects::PthreadMutexes || ended() {
             return false;
         }
         std::mem::forget(Arc::clone(&self.map));
@@ -937,6 +947,8 @@ struct LocalEntry {
     txnid: AtomicU64,
     /// `true` while a transaction owns it (`mr_pid != 0`).
     owned: AtomicBool,
+    /// The handle of that transaction (`Environment::id`).
+    env: AtomicU64,
 }
 
 /// A read transaction's entry in [`LocalReaders`]. Dropping it releases the
@@ -951,8 +963,9 @@ pub(crate) struct LocalReadersGuard<'a>(#[allow(dead_code)] MutexGuard<'a, Vec<A
 impl LocalReaders {
     /// Claims an entry for a read transaction. A released entry is reused
     /// first. This is the slot search of `mdb_txn_renew0`. The txnid of
-    /// the entry is [`IDLE`].
-    pub(crate) fn acquire(&self) -> LocalSlot {
+    /// the entry is [`IDLE`]. `env` is the handle of the transaction
+    /// (`Environment::id`).
+    pub(crate) fn acquire(&self, env: u64) -> LocalSlot {
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         // Entries are only claimed under the mutex, so a free one stays
         // free until we take it. The acquire load pairs with the release
@@ -964,13 +977,27 @@ impl LocalReaders {
                 let e = Arc::new(LocalEntry {
                     txnid: AtomicU64::new(IDLE),
                     owned: AtomicBool::new(false),
+                    env: AtomicU64::new(env),
                 });
                 entries.push(Arc::clone(&e));
                 e
             }
         };
+        entry.env.store(env, Ordering::Relaxed);
         entry.owned.store(true, Ordering::Relaxed);
         LocalSlot(entry)
+    }
+
+    /// For the close of the handle `env`: gives up the entries of its read
+    /// transactions that were leaked with `mem::forget`. They would pin
+    /// their snapshots as long as another handle of the file is open.
+    ///
+    /// The entries leave the list and are not reused. So nothing breaks if
+    /// such a transaction is dropped after all.
+    pub(crate) fn abandon(&self, env: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .retain(|e| !e.owned.load(Ordering::Acquire) || e.env.load(Ordering::Relaxed) != env);
     }
 
     /// `mdb_find_oldest` over the readers of this process: returns the

@@ -827,6 +827,9 @@ impl<'env> RwTxn<'env> {
         self.node_del(csrc, key.len())?;
 
         self.node_move_fixups(csrc, cdst, fromleft)?;
+        // A cursor on the moved node is now on the other page, and can step
+        // onto the page that it came from once more.
+        self.core.node_moves = self.core.node_moves.saturating_add(1);
 
         // Update the parent separators.
         if self.cur(csrc).ki_top() == 0 {
@@ -902,9 +905,13 @@ impl<'env> RwTxn<'env> {
                 if m3 != cdst && w3.pg[top] == mpd && w3.ki[top] >= cdst_ki {
                     w3.ki[top] = w3.ki[top].wrapping_add(1);
                 }
-                if m3 != csrc && w3.pg[top] == mps && w3.ki[top] == csrc_ki {
+                // The moved node is the last one of its page. A failed
+                // search can leave a cursor just past it. C leaves such a
+                // cursor behind, and it then goes backwards or reads a
+                // stale slot (KNOWN_C_BUGS.md row 101).
+                if m3 != csrc && w3.pg[top] == mps && w3.ki[top] >= csrc_ki {
                     w3.pg[top] = cdst_pg;
-                    w3.ki[top] = cdst_ki;
+                    w3.ki[top] = cdst_ki + (w3.ki[top] - csrc_ki);
                     w3.ki[top - 1] = w3.ki[top - 1].wrapping_add(1);
                 }
             } else {
@@ -1060,6 +1067,8 @@ impl<'env> RwTxn<'env> {
             // C: mdb_dbi_open(txn, key.mv_data, 0, &i). The key is used
             // as a C string, because 1.0 stores the name with its NUL.
             let name = key.split(|&b| b == 0).next().unwrap_or_default();
+            let was_open = self.core.env.dbis.is_open(name);
+            let drops = self.w.dropped.len();
             let db = match self.create_db_bytes(Some(name), DatabaseFlags::empty()) {
                 Ok(db) => db,
                 Err(e) if e.not_found() => return Ok(true),
@@ -1069,6 +1078,11 @@ impl<'env> RwTxn<'env> {
             // read before the drop, or the pages of the tree would leak.
             self.core.fresh_dbi(db, crate::core::dbi::DB_VALID)?;
             self.mdb_drop(db.0 as usize, true)?;
+            // The abort of a nested transaction reopens the handles that it
+            // closed. The program never had this one.
+            if !was_open {
+                self.w.dropped.truncate(drops);
+            }
             // C: any failure to find a first record ends the loop.
             match self.cursor_get(id, None, None, CursorOp::First) {
                 Ok(Some((k, _))) => key = k.to_vec(),

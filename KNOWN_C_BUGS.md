@@ -131,6 +131,10 @@ leave the rest to the section.
 | [98](#row-98) | `mdb_cursor_put` | `MDB_MULTIPLE` leaves another cursor on a wrong page. | Keeps the cursor right. | None |
 | [99](#row-99) | `mdb_dbi_open` | `MDB_CREATE` can return a handle of a dropped database without creating it. | Creates it. | None |
 | [100](#row-100) | `mdb_cursor_put` | `MDB_CURRENT` with `MDB_NODUPDATA` on a duplicate crashes. | Replaces the item. | None |
+| [101](#row-101) | `mdb_node_move` | A cursor past the end of a leaf can go backwards after a delete. | Moves it along. | None |
+| [102](#row-102) | `MDB_PREVSNAPSHOT` | A write transaction that does not commit damages the newest snapshot. | Gives it up first. | See details |
+| [103](#row-103) | 1.0 `mdb_drop` on the main DB | Reads past the end of an ordinary key. | Uses only the key. | None |
+| [104](#row-104) | `mdb_pages_xkeep` | Reads a stale slot, and can then keep a page that it should spill. | Checks the index. | Layout can differ |
 
 ## Details
 
@@ -1862,11 +1866,17 @@ walks are page allocation, the count of the copy and
 Every cursor counts the leaves that `cursor_next`, `cursor_prev` and
 `MDB_PREV_MULTIPLE` step onto in one direction since the cursor was last
 positioned from the root. The cursor fails with `MDB_CORRUPTED` when the
-count goes beyond the pages of the snapshot plus the pages that its write
-transaction allocated (`Walk` in `core/cursor.rs`, `TxnCore::walk_limit`).
+count goes beyond the sum of these (`Walk` in `core/cursor.rs`,
+`TxnCore::walk_limit`):
+
+* the pages of the snapshot,
+* the pages that its write transaction allocated,
+* the nodes that the transaction moved between neighbour pages.
+
 A walk over a sound tree never gets there. This also holds while the
-transaction changes the tree under the walk, since only an allocation
-can put a leaf ahead of the cursor again. The limit bounds `mdb_dump`,
+transaction changes the tree under the walk, since only an allocation or
+a moved node can put a leaf ahead of the cursor again. The limit bounds
+`mdb_dump`,
 `mdb_stat` and every walk of a program.
 
 `drop_db` and `clear_db` fail with `MDB_CORRUPTED`, and the transaction
@@ -2939,10 +2949,9 @@ leaves it. So a peer that waited, C or Rust, reads and builds on the
 latest snapshot. C 1.0 leaves the txnid of the previous snapshot.
 
 **A killed process.** Nothing runs at the end of a process that is killed.
-So rlmdb keeps the newest txnid in the lock file all the time, and the
-handle remembers the older one for itself. The older txnid is in the lock
-file only while a write transaction of the handle runs. A peer that takes
-over after a kill in that time has the problem of C.
+So rlmdb keeps the newest txnid in the lock file, and the handle remembers
+the older one for itself. This changes when a write transaction gives up the
+newest snapshot ([row 102](#row-102)).
 
 **Tests.** `rlmdb/tests/prev_snapshot.rs` `others_wait_for_the_first_commit`,
 and the interop scenario `prev_snapshot`. Without the fix, the waiting C
@@ -3253,7 +3262,8 @@ A damaged meta page can claim more pages than the file has
 * It must not be empty.
 * It must end within the snapshot (`mm_last_pg`).
 * It must end within the data file, unless this transaction or an
-  ancestor wrote it.
+  ancestor wrote it. Such a run must not be longer than its buffer in
+  memory.
 
 Otherwise the delete, overwrite or drop fails with `MDB_CORRUPTED`
 (`RwTxn::overflow_run_pages`, `RwTxn::dropped_run_pages`). A run or a page
@@ -3904,6 +3914,101 @@ so the process is killed by a signal.
 is replaced, as with `MDB_CURRENT` alone.
 
 **Interop impact.** None.
+
+<a id="row-101"></a>
+### Row 101: A cursor past the end of a leaf goes backwards
+
+**Where in C.** `mdb.c`, `mdb_node_move` (0.9 line 8183, 1.0 line 10083). It
+corrects the other cursors when it moves the last node of a leaf to the next
+leaf. It corrects only those that are exactly on that node.
+
+**What C does.** A search for a missing key can leave a cursor just past the
+last item of a leaf. A delete in the next leaf can then move that last item
+over. The cursor stays on the old page, and is now one slot too far.
+
+* `MDB_NEXT` returns the item before the searched key, so the cursor goes
+  backwards.
+* `MDB_PREV` reads a slot that is no longer in use. It can return the wrong
+  item.
+
+In a test of 39,800 moves, 388 went backwards and 154 returned a wrong
+previous item.
+
+**What rlmdb does.** The cursor moves along with the node. It is then
+before the next item, as after a failed search in the middle of a leaf. So
+`MDB_GET_CURRENT` returns that item, where C returns `MDB_NOTFOUND`.
+
+**Interop impact.** None. This is cursor state.
+
+**Tests.** `rlmdb/tests/write_review.rs`.
+
+<a id="row-102"></a>
+### Row 102: A transaction with `MDB_PREVSNAPSHOT` damages the newest snapshot
+
+**Where in C.** `mdb.c` 1.0, a write transaction of a handle with the flag,
+before its first commit. `mdb_page_alloc` takes pages from the free list of
+the older snapshot.
+
+**What C does.** The newest snapshot uses pages that are free in the older
+one. The transaction overwrites them, while the meta page still names the
+newest snapshot. That is right if the transaction commits. If it does not,
+the newest snapshot is damaged. These cases write pages before the commit:
+
+* a large transaction that spills,
+* any change with `MDB_WRITEMAP`,
+* `mdb_txn_prepare`, followed by an abort.
+
+A commit that fails, or a process that is killed during it, has the same
+effect.
+
+If the write of the meta page fails, C writes the page back with the old
+`mm_txnid` and the new trees. Here the old txnid is the newest one, so the
+failed commit becomes visible.
+
+**What rlmdb does.** Before the transaction writes its first page, it undoes
+the newest snapshot on disk, as `mdb_env_rollback` does. The older snapshot
+is then the newest (`Environment::give_up_newest`). If the transaction does
+not commit, the file holds the older snapshot, whole. A transaction that
+aborts before it writes a page leaves the newest snapshot as it is.
+
+**Interop impact.** A commit leaves the file that C leaves. After an abort,
+C and rlmdb read the older snapshot.
+
+**Tests.** `rlmdb/tests/prev_snapshot.rs`.
+
+<a id="row-103"></a>
+### Row 103: Emptying the main DB reads past a key
+
+**Where in C.** `mdb.c` 1.0, `mdb_drop` on the main DB (line 12628) and
+`mdb_dbi_open` (line 12341).
+
+**What C does.** `mdb_drop` deletes the named databases first. It passes the
+key of each record to `mdb_dbi_open`, which takes its length with `strlen`.
+The names of databases end with a NUL. The key of an ordinary record does
+not, so C reads past its end. At the end of a page it reads past the page.
+AddressSanitizer reports it.
+
+**What rlmdb does.** It takes the name from the bytes of the key.
+
+**Interop impact.** None.
+
+<a id="row-104"></a>
+### Row 104: The spill reads a stale slot of a cursor past the end
+
+**Where in C.** `mdb.c`, `mdb_pages_xkeep` (0.9 line 2021, 1.0 line 2486). It
+looks at the node of each cursor to find the sub-databases in use.
+
+**What C does.** A put with `MDB_APPEND` sets the cursor just past the last
+item before it checks for a spill. C then reads the slot there, which is not
+in use. If its old contents look like a sub-database, C keeps a page in
+memory that it should write.
+
+**What rlmdb does.** It checks the index first.
+
+**Interop impact.** The two can spill different pages in such a transaction.
+The files can then have another layout, and the same contents. This is the
+one known exception to equal spill decisions. It was only seen with a very
+small limit of dirty pages.
 
 ## LMDB 1.0
 

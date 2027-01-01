@@ -1233,9 +1233,17 @@ fn claims_more(layout: &Layout, mut file: Vec<u8>) -> Vec<u8> {
 /// pages than the file has. The page count of the meta page bounds nothing
 /// then. Walks, drops and copies stop at the size of the file
 /// (`KNOWN_C_BUGS.md` rows 44 and 50).
+///
+/// A 0.9 file on Windows is as long as its map, so the size of the file bounds
+/// nothing there.
 #[test]
 fn a_false_page_count_does_not_lift_the_limits() {
-    for layout in [&V09, &V10] {
+    let layouts: &[&Layout] = if cfg!(windows) {
+        &[&V10]
+    } else {
+        &[&V09, &V10]
+    };
+    for &layout in layouts {
         let what = format!("{:?}", layout.format);
         let leaf: &[(&[u8], &[u8])] = &[(b"a", b"1"), (b"m", b"2"), (b"z", b"3")];
         let pages = shared_tree(layout, 2, SHARED_LEVELS, 4, leaf, |i| vec![b'a' + i as u8]);
@@ -1313,5 +1321,67 @@ fn a_drop_does_not_free_a_meta_page() {
         assert!(txn.commit().is_err());
         drop(env);
         assert!(std::fs::read(&path).unwrap()[..file.len()] == file[..]);
+    }
+}
+
+/// An overflow reference of a 1.0 file claims a long run at a page that the
+/// transaction has written. The drop must refuse the run. It would otherwise
+/// put every page up to the false last page of the meta page on the free
+/// list, and could run out of memory (KNOWN_C_BUGS.md row 78).
+#[test]
+fn a_long_run_at_a_written_page_is_refused() {
+    let none = WriteFlags::empty();
+    let dir = common::tempdir();
+    let open = |map: usize| {
+        let mut b = Environment::builder();
+        b.format(rlmdb::Format::V10)
+            .page_size(PS)
+            .max_dbs(4)
+            .map_size(map);
+        b.flags(rlmdb::EnvironmentFlags::NO_LOCK).open(dir.path())
+    };
+    let flags = rlmdb::DatabaseFlags::CREATE;
+    let env = open(4 << 20).unwrap();
+    let mut txn = env.begin_rw_txn().unwrap();
+    let a = txn.create_db(Some("a"), flags).unwrap();
+    let other = txn.create_db(Some("o"), flags).unwrap();
+    txn.put(a, b"k", &vec![0x5a; PS * 6 / 10], none).unwrap();
+    txn.commit().unwrap();
+    for i in 0..6u8 {
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.put(other, &[i], &[1; 900], none).unwrap();
+        txn.commit().unwrap();
+    }
+    drop(env);
+    let path = dir.path().join("data.mdb");
+    let sound = std::fs::read(&path).unwrap();
+    let pages = sound.len() / PS;
+    let (root, at) = (2..pages)
+        .find_map(|p| {
+            let page = &sound[p * PS..(p + 1) * PS];
+            let leaf = rlmdb::format::PageRef::with_layout(page, &V10)?.is_leaf();
+            let at = page.windows(2).rposition(|w| w == b"k\0");
+            Some((p, at.filter(|_| leaf)? + 2))
+        })
+        .unwrap();
+    let map: usize = 1 << 30;
+    let last = (map / PS - 200) as u64;
+    for target in 2..pages as u64 {
+        let mut file = sound.clone();
+        for page in 0..2 {
+            let at = page * PS + V10.meta_offset() + rlmdb::format::layout::META_LAST_PGNO;
+            file[at..at + 8].copy_from_slice(&last.to_ne_bytes());
+        }
+        let page = &mut file[root * PS..(root + 1) * PS];
+        page[at..at + 8].copy_from_slice(&target.to_ne_bytes());
+        page[at + 16..at + 24].copy_from_slice(&(last - target).to_ne_bytes());
+        std::fs::write(&path, &file).unwrap();
+        let env = open(map).unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        let a = txn.open_db(Some("a")).unwrap();
+        // This makes pages dirty, one of them perhaps `target`.
+        if txn.put(a, b"z", b"z", none).is_ok() {
+            expect_corrupted("drop_db", txn.drop_db(a));
+        }
     }
 }

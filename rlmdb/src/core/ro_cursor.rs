@@ -129,6 +129,10 @@ pub struct RoCursor<'txn> {
     mx: Option<Cursor<'txn>>,
     /// `md_dcmp`: the duplicate order.
     dcmp: Option<Comparator>,
+    /// The [`name_id`](crate::core::dbi::name_id) of the database. `None` for
+    /// a cursor made of the state of a write cursor, which was checked
+    /// already.
+    name_id: Option<u64>,
 }
 
 impl std::fmt::Debug for RoCursor<'_> {
@@ -150,6 +154,7 @@ impl<'txn> RoCursor<'txn> {
             mc: Cursor::new(entry.db, entry.key_cmp, 0, txn.layout),
             mx: new_xcursor(entry, txn.layout),
             dcmp: entry.dup_cmp,
+            name_id: Some(entry.name_id),
         }
     }
 
@@ -168,6 +173,7 @@ impl<'txn> RoCursor<'txn> {
             mc,
             mx,
             dcmp,
+            name_id: None,
         }
     }
 
@@ -293,9 +299,10 @@ impl<'txn> RoCursor<'txn> {
         let dbs = self.txn.dbs.borrow();
         if let Some(e) = dbs.get(self.dbi.0 as usize) {
             // An entry that the transaction forgot belongs to a closed
-            // handle. It is not the entry of this database, so keep what
-            // the cursor has.
-            if e.state & DB_VALID != 0 {
+            // handle. An entry with another name belongs to a database
+            // that got the handle after that. Neither is the entry of this
+            // database, so keep what the cursor has.
+            if e.state & DB_VALID != 0 && self.name_id.is_none_or(|id| id == e.name_id) {
                 self.mc.cmp = e.key_cmp;
                 self.dcmp = e.dup_cmp;
             }

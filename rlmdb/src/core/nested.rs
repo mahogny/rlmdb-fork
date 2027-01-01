@@ -111,6 +111,7 @@ pub(crate) struct ParentParts<'a> {
     dbs: &'a mut Vec<TxnDb>,
     next_pgno: &'a mut u64,
     allocations: &'a mut u64,
+    node_moves: &'a mut u64,
     w: &'a mut WriteState,
 }
 
@@ -123,6 +124,7 @@ impl NestedParent for RwTxn<'_> {
             dbs: self.core.dbs.get_mut(),
             next_pgno: &mut self.core.next_pgno,
             allocations: &mut self.core.allocations,
+            node_moves: &mut self.core.node_moves,
             w: &mut self.w,
         }
     }
@@ -213,6 +215,7 @@ impl<'env> RwTxn<'env> {
         core.txnid = self.core.txnid;
         core.next_pgno = self.core.next_pgno;
         core.allocations = self.core.allocations;
+        core.node_moves = self.core.node_moves;
         let mut layer = Layer {
             dirty: std::mem::take(&mut self.core.dirty),
             spilled: std::mem::take(&mut self.core.spilled),
@@ -318,6 +321,7 @@ impl<'env> RwTxn<'env> {
             p.w.free_pgs.append_list(&self.w.free_pgs);
             *p.next_pgno = self.core.next_pgno;
             *p.allocations = self.core.allocations;
+            *p.node_moves = self.core.node_moves;
             p.w.flags = self.w.flags;
 
             // Update parent's DB table, preserving parent's DB_NEW status.
@@ -408,7 +412,11 @@ impl<'env> RwTxn<'env> {
                 // the slot is kept for another database, or the name is
                 // open in another slot by now.
                 if pe.state == 0 && slot.valid {
-                    if !self.core.slot_held_for_other(i, id) {
+                    // Only what an ancestor holds counts. This transaction
+                    // may have dropped a second database from the slot, and
+                    // that drop is undone as well.
+                    let mut held = self.core.held_slots.iter();
+                    if !held.any(|&(s, h)| s == i && h != id) {
                         registry.reopen_unused(i, slot);
                     }
                     continue;

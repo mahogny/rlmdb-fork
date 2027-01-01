@@ -231,6 +231,10 @@ impl<'env> RwTxn<'env> {
     ) -> Result<(u64, PageSlot)> {
         // Counted first, whatever the outcome (see `TxnCore::walk_limit`).
         self.core.allocations = self.core.allocations.saturating_add(num as u64);
+        // With MDB_WRITEMAP the new page is changed in the file at once.
+        if self.core.env.has_prev_snapshot() && self.core.env.write_map() {
+            self.before_first_write()?;
+        }
         // If there are any loose pages, just use them.
         if num == 1 {
             if let Some(pgno) = self.w.loose.pop() {

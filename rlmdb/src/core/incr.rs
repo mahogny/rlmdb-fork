@@ -159,6 +159,7 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, MutexGuard, RwLockWriteGuard};
 
@@ -417,9 +418,17 @@ impl Environment {
         let mut excl = Exclusive::take(self)?;
         let mut input = BufReader::with_capacity(LOAD_BUFFER, input);
         let mut loaded = Loaded::default();
-        let rc = load(self, &excl.map, &mut input, &mut loaded);
+        // The input is code of the caller and can panic. What was loaded by
+        // then is published, as after an error. Otherwise the next commit
+        // would overwrite it.
+        let rc = catch_unwind(AssertUnwindSafe(|| {
+            load(self, &excl.map, &mut input, &mut loaded)
+        }));
         let published = excl.publish(self, loaded);
-        rc.and(published)
+        match rc {
+            Ok(rc) => rc.and(published),
+            Err(panic) => resume_unwind(panic),
+        }
     }
 }
 

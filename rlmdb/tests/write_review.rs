@@ -1523,3 +1523,103 @@ fn the_old_pages_of_a_sub_cursor_are_not_read() {
         }
     }
 }
+
+/// A cursor steps through a database while the same transaction deletes the
+/// records behind it, as a queue does. The deletes merge and balance leaves,
+/// and can move the cursor back to a leaf that it was on. That must not
+/// count as a walk over a damaged tree (KNOWN_C_BUGS.md row 50).
+#[test]
+fn a_queue_can_delete_behind_its_cursor() {
+    let none = WriteFlags::empty();
+    for lag in (10..1000).step_by(8) {
+        for (start, op) in [
+            (CursorOp::First, CursorOp::Next),
+            (CursorOp::Last, CursorOp::Prev),
+        ] {
+            let dir = common::tempdir();
+            let env = env(dir.path());
+            let mut txn = env.begin_rw_txn().unwrap();
+            let db = txn.create_db(Some("q"), DatabaseFlags::CREATE).unwrap();
+            for i in 0..2000u32 {
+                txn.put(db, &i.to_be_bytes(), &[7; 8], none).unwrap();
+            }
+            let c = txn.open_cursor(db).unwrap();
+            let key = |i: u32| if op == CursorOp::Next { i } else { 1999 - i };
+            for i in 0..2000u32 {
+                let next = if i == 0 { start } else { op };
+                let got = txn.cursor_get(c, None, None, next).unwrap();
+                let got = got.map(|(k, _)| k.to_vec());
+                assert_eq!(got, Some(key(i).to_be_bytes().to_vec()), "lag {lag}");
+                if i >= lag {
+                    assert!(txn.del(db, &key(i - lag).to_be_bytes(), None).unwrap());
+                }
+            }
+        }
+    }
+}
+
+/// A search for a missing key leaves a cursor past the last item of a leaf.
+/// Deletes in the next leaf then move that last item over. The cursor must
+/// go along (KNOWN_C_BUGS.md row 101).
+#[test]
+fn a_cursor_past_the_end_of_a_leaf_follows_its_neighbour() {
+    let none = WriteFlags::empty();
+    let key = |i: u32| format!("k{i:04}").into_bytes();
+    for missing in (0..1000u32).step_by(7) {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let mut txn = env.begin_rw_txn().unwrap();
+        for i in 0..1000 {
+            txn.put(Dbi::MAIN, &key(i), &[b'v'; 200], none).unwrap();
+        }
+        let searched = [key(missing), b"x".to_vec()].concat();
+        let prev = txn.open_cursor(Dbi::MAIN).unwrap();
+        for i in missing + 1..(missing + 120).min(1000) {
+            let set = txn.cursor_get(prev, Some(&searched), None, CursorOp::Set);
+            assert!(set.unwrap().is_none());
+            assert!(txn.del(Dbi::MAIN, &key(i), None).unwrap());
+            let got = txn.cursor_get(prev, None, None, CursorOp::Prev).unwrap();
+            let got = got.map(|(k, _)| k.to_vec());
+            assert_eq!(got, Some(key(missing)), "missing {missing}, deleted {i}");
+        }
+    }
+}
+
+fn always_panics(_: &[u8], _: &[u8]) -> std::cmp::Ordering {
+    panic!("comparator")
+}
+
+/// A comparison function of the main DB panics. The caller can catch that,
+/// although the transaction ends while the thread unwinds.
+#[test]
+fn a_panicking_order_of_the_main_db_can_be_caught() {
+    let dir = common::tempdir();
+    let env = env(dir.path());
+    let a = env.create_db(Some("a"), DatabaseFlags::CREATE).unwrap();
+    let run = std::panic::AssertUnwindSafe(|| {
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.put(a, b"k", b"v", WriteFlags::empty()).unwrap();
+        txn.set_compare(Dbi::MAIN, Some(always_panics)).unwrap();
+        let _ = txn.get(Dbi::MAIN, b"a");
+    });
+    assert!(std::panic::catch_unwind(run).is_err());
+}
+
+/// A read transaction is leaked and its handle is closed. Another handle of
+/// the file, without a lock file, can reuse the pages of its snapshot.
+#[test]
+fn a_leaked_read_transaction_is_given_up_at_the_close() {
+    let dir = common::tempdir();
+    let open = || {
+        Environment::builder()
+            .map_size(32 << 20)
+            .flags(EnvironmentFlags::NO_LOCK | EnvironmentFlags::NO_SYNC)
+            .open(dir.path())
+            .unwrap()
+    };
+    let (first, second) = (open(), open());
+    std::mem::forget(first.begin_ro_txn().unwrap());
+    assert_eq!(second.in_memory_readers(), Some(1));
+    drop(first);
+    assert_eq!(second.in_memory_readers(), Some(0));
+}

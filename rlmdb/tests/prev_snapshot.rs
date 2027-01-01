@@ -806,3 +806,117 @@ fn a_killed_process_leaves_the_latest_snapshot() {
         }
     }
 }
+
+const RECORDS: u32 = 600;
+
+fn fill(txn: &mut rlmdb::RwTxn<'_>, n: u32, value: u8) {
+    for i in 0..n {
+        let value = [value; 1000];
+        txn.put(Dbi::MAIN, &i.to_be_bytes(), &value, WriteFlags::empty())
+            .unwrap();
+    }
+}
+
+/// Opens the environment normally. It must hold `RECORDS` records, which all
+/// have the value of the transaction that wrote the newest snapshot. Returns
+/// that value.
+fn whole_snapshot(dir: &Path, format: Format) -> u8 {
+    let env = open(dir, format, EnvironmentFlags::empty()).unwrap();
+    let txn = env.begin_ro_txn().unwrap();
+    let want = txn.id() as u8;
+    assert_eq!(
+        txn.stat(Dbi::MAIN).unwrap().entries as u32,
+        RECORDS,
+        "{format:?}"
+    );
+    for i in 0..RECORDS {
+        let v = txn.get(Dbi::MAIN, &i.to_be_bytes()).unwrap().unwrap();
+        assert!(v.iter().all(|&b| b == want), "{format:?}: record {i}");
+    }
+    want
+}
+
+/// The first write transaction of a handle with `PREV_SNAPSHOT` does not
+/// commit. It may have written over pages of the newest snapshot by then. The
+/// file must hold a whole snapshot afterwards (`KNOWN_C_BUGS.md` row 102).
+///
+/// * A transaction that wrote no pages leaves the newest snapshot.
+/// * One that did write leaves the older one.
+/// * A commit whose meta page cannot be written leaves one of the two.
+#[test]
+fn a_transaction_that_does_not_commit_leaves_a_whole_snapshot() {
+    let none = EnvironmentFlags::empty();
+    for format in FORMATS {
+        for how in ["small", "spill", "write map", "prepare", "failed commit"] {
+            let dir = common::tempdir();
+            {
+                let env = open(dir.path(), format, none).unwrap();
+                for v in 1..=5 {
+                    let mut txn = env.begin_rw_txn().unwrap();
+                    fill(&mut txn, RECORDS, v);
+                    txn.commit().unwrap();
+                }
+            }
+            let map = if how == "write map" {
+                EnvironmentFlags::WRITE_MAP
+            } else {
+                none
+            };
+            let env = open(dir.path(), format, EnvironmentFlags::PREV_SNAPSHOT | map).unwrap();
+            if how == "spill" {
+                env.set_dirty_limit(16);
+            }
+            let mut txn = env.begin_rw_txn().unwrap();
+            fill(&mut txn, if how == "small" { 20 } else { RECORDS }, 99);
+            match how {
+                "prepare" => txn.prepare().unwrap().abort(),
+                "failed commit" => {
+                    env.fail_next_meta_sync(5);
+                    assert!(txn.commit().is_err());
+                }
+                _ => txn.abort(),
+            }
+            if how != "failed commit" {
+                // The handle goes on from the older snapshot.
+                let txn = env.begin_ro_txn().unwrap();
+                assert_eq!(txn.id(), 4, "{format:?} {how}");
+                let v = txn.get(Dbi::MAIN, &1u32.to_be_bytes()).unwrap().unwrap();
+                assert_eq!(v[0], 4, "{format:?} {how}");
+            }
+            drop(env);
+            let left = whole_snapshot(dir.path(), format);
+            match how {
+                "small" => assert_eq!(left, 5, "{format:?}"),
+                "failed commit" => assert!(left == 4 || left == 5, "{format:?}"),
+                _ => assert_eq!(left, 4, "{format:?} {how}"),
+            }
+        }
+    }
+}
+
+/// As above, with a single commit before. The older snapshot is the empty
+/// one of a new environment, with txnid 0.
+#[test]
+fn giving_up_the_first_commit_of_all() {
+    for format in FORMATS {
+        let dir = common::tempdir();
+        put(
+            &open(dir.path(), format, EnvironmentFlags::empty()).unwrap(),
+            "a",
+            "1",
+        );
+        let env = open(dir.path(), format, EnvironmentFlags::PREV_SNAPSHOT).unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        fill(&mut txn, 10, 9);
+        txn.prepare().unwrap().abort();
+        drop(env);
+        c_reads(dir.path(), format, "");
+        let env = open(dir.path(), format, EnvironmentFlags::empty()).unwrap();
+        assert_eq!(contents(&env), (String::new(), 0), "{format:?}");
+        put(&env, "b", "2");
+        drop(env);
+        c_reads(dir.path(), format, "b=2");
+        let env = open(dir.path(), format, EnvironmentFlags::empty()).unwrap();
+        assert_eq!(contents(&env), ("b=2".into(), 1), "{format:?}");
+    }
+}

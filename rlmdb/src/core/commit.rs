@@ -180,6 +180,18 @@ impl<'env> RwTxn<'env> {
         rc
     }
 
+    /// Must be called before the transaction changes any page of the data
+    /// file. With `PREV_SNAPSHOT` it gives the newest snapshot up
+    /// ([`Environment::give_up_newest`]). Otherwise it does nothing.
+    pub(crate) fn before_first_write(&self) -> Result<()> {
+        let env = self.core.env;
+        if !env.has_prev_snapshot() {
+            return Ok(());
+        }
+        let began_as = self.w.split_from.unwrap_or(self.core.txnid);
+        env.give_up_newest(began_as.wrapping_sub(1))
+    }
+
     /// The writing part of `mdb_page_flush` for the dirty pages `pgnos`,
     /// which are in ascending order. `mdb_page_spill` uses it.
     ///
@@ -216,6 +228,9 @@ impl<'env> RwTxn<'env> {
     /// written. C's `mdb_page_flush` only clears the dirty flags then.
     /// `Environment::sync_pages` takes the pages to the disk.
     fn write_runs(&mut self, runs: &[(u64, PageSlot, usize)]) -> Result<()> {
+        if !runs.is_empty() {
+            self.before_first_write()?;
+        }
         if !self.core.dirty.is_mapped() {
             self.write_batches(runs)?;
         }

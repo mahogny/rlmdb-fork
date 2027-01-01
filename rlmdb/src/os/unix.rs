@@ -42,6 +42,46 @@ pub fn thread_id() -> u64 {
     t as usize as u64
 }
 
+/// The number of the calling thread in the kernel (`gettid()`), for
+/// [`thread_has_ended`]. It is 0 on systems other than Linux and Android.
+///
+/// The number is not cached. The thread of a forked child has another one.
+pub fn kernel_thread_id() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: gettid takes no arguments and always succeeds.
+        let id = unsafe { libc::syscall(libc::SYS_gettid) };
+        u64::try_from(id).unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    0
+}
+
+/// Whether the thread of this process with the [`kernel_thread_id`] `id` has
+/// ended. The result is `false` if that is not known.
+///
+/// The number can have gone to a new thread. The result is then `false` too.
+pub fn thread_has_ended(id: u64) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let Ok(id) = libc::c_int::try_from(id) else {
+            return false;
+        };
+        if id <= 0 {
+            return false;
+        }
+        // SAFETY: tgkill with signal 0 sends nothing. It only checks whether
+        // the thread exists, and takes plain numbers.
+        let rc = unsafe { libc::syscall(libc::SYS_tgkill, getpid(), id, 0) };
+        rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = id;
+        false
+    }
+}
+
 /// `strerror(code)` of the C library.
 pub fn strerror(code: i32) -> String {
     let mut buf = [0 as libc::c_char; 256];
@@ -1220,6 +1260,24 @@ pub fn msync_file(file: &File, flags: libc::c_int) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Linux and Android a thread that ended is told from one that runs.
+    /// Elsewhere the answer is always that it may still run.
+    #[test]
+    fn threads_that_ended() {
+        let known = cfg!(any(target_os = "linux", target_os = "android"));
+        let here = kernel_thread_id();
+        assert_eq!(here != 0, known);
+        assert!(!thread_has_ended(here));
+        assert!(!thread_has_ended(0));
+        let other = std::thread::spawn(kernel_thread_id).join().unwrap();
+        // The kernel may need a moment to remove a thread after the join.
+        let gone = (0..if known { 200 } else { 1 }).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            thread_has_ended(other)
+        });
+        assert_eq!(gone, known);
+    }
     use std::io::Write;
 
     #[test]

@@ -551,7 +551,7 @@ pub struct EnvironmentBuilder;      // map_size, max_readers, max_dbs, flags(Env
 impl Environment {
     pub fn open_db(&self, name: Option<&str>) -> Result<Dbi>;                     // existing only
     pub fn create_db(&self, name: Option<&str>, flags: DatabaseFlags) -> Result<Dbi>;
-    pub fn close_db(&self, db: Dbi);                                             // later use -> Err(BadDbi)
+    pub fn close_db(&self, db: Dbi);                                             // do not use it later; see the rustdoc
     pub fn begin_ro_txn(&self) -> Result<RoTxn<'_>>;
     pub fn begin_rw_txn(&self) -> Result<RwTxn<'_>>;
     pub fn sync(&self, force: bool) -> Result<()>;

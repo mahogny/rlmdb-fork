@@ -611,3 +611,176 @@ fn a_handle_never_names_another_database() {
         assert_eq!(count(&env, name, i as u8), 300);
     }
 }
+
+/// A nested transaction empties the main DB of a 1.0 file and aborts. That
+/// drops every named database through handles that the program never had.
+/// They must not be open afterwards.
+#[test]
+fn an_aborted_clear_of_the_main_db_opens_no_handles() {
+    let dir = common::tempdir();
+    {
+        let env = env(dir.path(), Format::V10, 8);
+        make(&env, "a", 1);
+        make(&env, "b", 2);
+    }
+    let env = env(dir.path(), Format::V10, 2);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let mut child = txn.begin_nested_txn().unwrap();
+    child.clear_db(Dbi::MAIN).unwrap();
+    child.abort();
+    // Two slots: both must be free.
+    txn.create_db(Some("y"), CREATE).unwrap();
+    txn.create_db(Some("z"), CREATE).unwrap();
+    txn.abort();
+    assert_eq!(count(&env, "a", 1), 300);
+    let mut txn = env.begin_rw_txn().unwrap();
+    env.close_db(Dbi::from_raw(2));
+    txn.clear_db(Dbi::MAIN).unwrap();
+}
+
+/// The drop of a database in a nested transaction is undone, while a reader
+/// has opened the database again. The handle keeps its order, also if the
+/// parent had not used it.
+#[test]
+fn an_undone_drop_keeps_the_order() {
+    for parent_used_it in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path(), Format::V09, 8);
+        let a = env.create_db(Some("a"), CREATE).unwrap();
+        env.set_compare(a, Some(reverse)).unwrap();
+        let key = |i: u32| i.to_be_bytes();
+        let mut txn = env.begin_rw_txn().unwrap();
+        for i in 0..20 {
+            txn.put(a, &key(i), b"v", NONE).unwrap();
+        }
+        txn.commit().unwrap();
+
+        let mut txn = env.begin_rw_txn().unwrap();
+        if parent_used_it {
+            txn.get(a, &key(0)).unwrap();
+        }
+        let mut child = txn.begin_nested_txn().unwrap();
+        child.drop_db(a).unwrap();
+        assert_eq!(env.open_db(Some("a")).unwrap(), a);
+        child.abort();
+        for i in 0..20 {
+            assert!(txn.get(a, &key(i)).unwrap().is_some(), "key {i}");
+            txn.put(a, &key(i), b"w", NONE).unwrap();
+        }
+        assert_eq!(txn.stat(a).unwrap().entries, 20);
+        txn.commit().unwrap();
+    }
+}
+
+/// The abort of a transaction that created a database leaves the handle
+/// alone that a reader of an older snapshot opened for the same name.
+#[test]
+fn an_abort_leaves_the_reader_of_a_dropped_database() {
+    for format in [Format::V09, Format::V10] {
+        for nested in [false, true] {
+            let dir = common::tempdir();
+            let env = env(dir.path(), format, 8);
+            let a = make(&env, "a", 1);
+            let old = env.begin_ro_txn().unwrap();
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.drop_db(a).unwrap();
+            let key = 1u32.to_be_bytes();
+            let seen = if nested {
+                let seen = old.open_db(Some("a")).unwrap();
+                let mut child = txn.begin_nested_txn().unwrap();
+                child.create_db(Some("a"), CREATE).unwrap();
+                child.abort();
+                seen
+            } else {
+                txn.commit().unwrap();
+                let seen = old.open_db(Some("a")).unwrap();
+                let mut txn = env.begin_rw_txn().unwrap();
+                txn.create_db(Some("a"), CREATE).unwrap();
+                txn.abort();
+                seen
+            };
+            assert!(
+                old.get(seen, &key).unwrap().is_some(),
+                "{format:?} {nested}"
+            );
+        }
+    }
+}
+
+/// A reader that begins right after a commit created a database can open it.
+/// The commit publishes its snapshot before the handle.
+#[test]
+fn a_database_can_be_opened_right_after_its_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    let txn = env.begin_ro_txn().unwrap();
+                    let exists = txn.get(Dbi::MAIN, b"exists").unwrap() == Some(b"1");
+                    let rc = txn.open_db(Some("x"));
+                    // A newer commit dropped the database, and it may be
+                    // created again just now. The open may fail then.
+                    let newest = env.info().unwrap().last_txnid as u64 == txn.id();
+                    if exists && newest {
+                        rc.expect("the database is in the newest snapshot");
+                    }
+                }
+            });
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < end {
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.create_db(Some("x"), CREATE).unwrap();
+            txn.put(Dbi::MAIN, b"exists", b"1", NONE).unwrap();
+            txn.commit().unwrap();
+            let mut txn = env.begin_rw_txn().unwrap();
+            let x = txn.open_db(Some("x")).unwrap();
+            txn.drop_db(x).unwrap();
+            txn.put(Dbi::MAIN, b"exists", b"0", NONE).unwrap();
+            txn.commit().unwrap();
+        }
+        stop.store(true, Ordering::SeqCst);
+    });
+}
+
+/// A nested transaction drops a database, opens another one in its slot, and
+/// drops that one too. The abort brings the first handle back.
+#[test]
+fn an_abort_after_two_drops_in_one_slot() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 1);
+    let b = make(&env, "b", 2);
+    env.close_db(b);
+    let a = make(&env, "a", 1);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let mut child = txn.begin_nested_txn().unwrap();
+    child.drop_db(a).unwrap();
+    let b = child.open_db(Some("b")).unwrap();
+    child.drop_db(b).unwrap();
+    child.abort();
+    assert!(txn.get(a, &1u32.to_be_bytes()).unwrap().is_some());
+}
+
+/// The handle of an open read cursor is closed, and a database with another
+/// order gets it. The cursor keeps its own order.
+#[test]
+fn a_read_cursor_keeps_the_order_of_its_database() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    let b = env
+        .create_db(Some("b"), CREATE | DatabaseFlags::REVERSE_KEY)
+        .unwrap();
+    env.close_db(b);
+    let a = make(&env, "a", 1);
+    let txn = env.begin_ro_txn().unwrap();
+    let mut cursor = txn.cursor(a).unwrap();
+    env.close_db(a);
+    assert_eq!(txn.open_db(Some("b")).unwrap(), a);
+    for i in 0..300u32 {
+        assert!(cursor.set(&i.to_be_bytes()).unwrap().is_some(), "key {i}");
+    }
+}

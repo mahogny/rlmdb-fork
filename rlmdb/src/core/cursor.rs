@@ -140,11 +140,15 @@ pub(crate) struct Kv<'t> {
 ///
 /// A walk in one direction over a sound tree reaches each of its leaves
 /// once. In a write transaction, changes to the tree can put a leaf ahead
-/// of the cursor again only by allocating it. That is the new page of a
-/// split, the copy of a page that was touched, or a freed page that is
-/// reused. So a walk makes fewer steps than [`TxnCore::walk_limit`], which
-/// is the pages of the snapshot plus those that the write transaction
-/// allocated.
+/// of the cursor again in two ways:
+///
+/// * They allocate it. That is the new page of a split, the copy of a page
+///   that was touched, or a freed page that is reused.
+/// * They balance two leaves. The node of the cursor moves to the page that
+///   the cursor came from, and the cursor moves with it.
+///
+/// So a walk makes fewer steps than [`TxnCore::walk_limit`], which counts
+/// both.
 ///
 /// A damaged tree can have branch pages that share a child: two branches,
 /// or two slots of one, name the same page. A walk reaches that child

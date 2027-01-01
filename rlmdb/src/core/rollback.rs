@@ -265,8 +265,24 @@ impl Environment {
             self.publish_raw(published);
             return Err(MdbError::CantRollback.into());
         }
+        let rolled_back = self.rolled_back_meta(&current, &previous);
+        if let Err(e) = write_meta_page(self, newest, &rolled_back, Some(&current), false) {
+            self.set_exclusive_prev_txnid(prev);
+            self.publish_raw(published);
+            return Err(e);
+        }
+        // With PREV_SNAPSHOT the environment stepped back from `txnid`
+        // already, and now `txnid` is gone. The flag has done its work.
+        // End it as the first commit does: share the lock and report the
+        // newest meta page. C keeps the flag (row 71).
+        self.end_prev_snapshot(previous.txnid)
+    }
+
+    /// The meta page that replaces `current` when the snapshot is undone and
+    /// `previous` becomes the newest one.
+    fn rolled_back_meta(&self, current: &Meta, previous: &Meta) -> Meta {
         let free = current.dbs[0];
-        let rolled_back = Meta {
+        Meta {
             magic: MDB_MAGIC,
             version: self.layout().data_version,
             address: 0,
@@ -283,18 +299,42 @@ impl Environment {
             ],
             // mt_next_pgno - 1 with mt_next_pgno 0.
             last_pgno: u64::MAX,
-            txnid: txnid & 1,
-        };
-        if let Err(e) = write_meta_page(self, newest, &rolled_back, Some(&current), false) {
-            self.set_exclusive_prev_txnid(prev);
-            self.publish_raw(published);
-            return Err(e);
+            // Older than `previous`. The first commit of all has txnid 1,
+            // and the page before it has 0. Both pages then have 0, as in a
+            // new environment, and meta page 0 counts as the newest.
+            txnid: (current.txnid & 1).min(previous.txnid),
         }
-        // With PREV_SNAPSHOT the environment stepped back from `txnid`
-        // already, and now `txnid` is gone. The flag has done its work.
-        // End it as the first commit does: share the lock and report the
-        // newest meta page. C keeps the flag (row 71).
-        self.end_prev_snapshot(previous.txnid)
+    }
+
+    /// Undoes the snapshots that are newer than `base`, as a rollback does.
+    /// It is for a write transaction that began on `base` with
+    /// `PREV_SNAPSHOT`, and that is about to write its first page.
+    ///
+    /// The free list of `base` names pages that the newest snapshot uses. The
+    /// transaction takes its pages from there. C overwrites them while the
+    /// meta page still names the newest snapshot. If the transaction does
+    /// not commit, that snapshot is damaged (`KNOWN_C_BUGS.md` row 102).
+    ///
+    /// The meta page is synced before this returns, unless the environment
+    /// has `NO_SYNC`. So the order holds after a power failure too.
+    ///
+    /// The commit overwrites the same meta page. The file is then the one
+    /// that C writes.
+    pub(crate) fn give_up_newest(&self, base: u64) -> Result<()> {
+        let metas = [self.read_meta(0)?, self.read_meta(1)?];
+        let newest = pick_newest(&metas);
+        let (current, previous) = (metas[newest], metas[newest ^ 1]);
+        if current.txnid <= base {
+            return Ok(()); // done already
+        }
+        if previous.txnid != base || newest != (current.txnid & 1) as usize {
+            return Err(MdbError::Corrupted.into());
+        }
+        // A process that takes over after this one was killed starts from
+        // `mti_txnid`. It must not name a meta page that holds no snapshot.
+        self.publish_raw(base);
+        let undone = self.rolled_back_meta(&current, &previous);
+        write_meta_page(self, newest, &undone, Some(&current), true)
     }
 
     /// Returns the last committed txnid, which new read transactions
