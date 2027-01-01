@@ -203,6 +203,12 @@ impl<'env> RwTxn<'env> {
             })
             .collect();
         let mut core = TxnCore::new(self.core.env, dbs);
+        // The slots that this transaction or an ancestor has changes in.
+        // Their views stay as they are while the child runs.
+        core.held_slots = (CORE_DBS as usize..core.dbs.get_mut().len())
+            .filter_map(|i| self.core.changes_in_slot(i).map(|id| (i, id)))
+            .chain(self.core.held_slots.iter().copied())
+            .collect();
         core.map = Arc::clone(&self.core.map);
         core.txnid = self.core.txnid;
         core.next_pgno = self.core.next_pgno;
@@ -238,6 +244,7 @@ impl<'env> RwTxn<'env> {
             base_mapsize: self.w.base_mapsize,
             split_from: None,
             dropped: Vec::new(),
+            multiple_stored: 0,
             scratch: std::mem::take(&mut self.w.scratch),
             flush: Vec::new(),
         };
@@ -315,8 +322,14 @@ impl<'env> RwTxn<'env> {
 
             // Update parent's DB table, preserving parent's DB_NEW status.
             let child_dbs = self.core.dbs.get_mut();
+            //
+            // C keeps DB_NEW also if the child dropped the database. The
+            // slot can then hold another database by the end of the
+            // transaction, which would be taken for the new one
+            // (KNOWN_C_BUGS.md row 91).
             for (i, (pe, ce)) in p.dbs.iter_mut().zip(child_dbs.iter()).enumerate() {
-                let keep_new = if i < CORE_DBS as usize {
+                let same = ce.state & DB_VALID != 0 && ce.name_id == pe.name_id;
+                let keep_new = if i < CORE_DBS as usize || !same {
                     0
                 } else {
                     pe.state & DB_NEW
@@ -360,7 +373,7 @@ impl<'env> RwTxn<'env> {
             let child_dbs = self.core.dbs.get_mut();
             for (i, e) in child_dbs.iter().enumerate().skip(CORE_DBS as usize) {
                 if e.state & DB_NEW != 0 {
-                    registry.finish_new(i, false, e.db.flags);
+                    registry.finish_new(i, e.seq, false, e.db.flags);
                 }
             }
             // Reopen the handles that the child closed with drop_db,

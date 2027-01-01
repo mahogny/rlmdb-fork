@@ -1400,14 +1400,6 @@ arrays are 32 and 64 KiB: half a page and a page.
 Larger data must not point into the transaction's pages (see
 [Undefined behaviour that remains](#undefined-behaviour-that-remains)).
 
-#### Other differences of this group
-
-* <a id="diff-multiple-fails"></a>**An `MDB_MULTIPLE` put that fails
-  after storing some items** sets `data[1].mv_size` to 0 and leaves
-  `data[0].mv_data` unchanged. C sets `data[1].mv_size` to the number of
-  items stored and advances `data[0].mv_data` to the failing one.
-  Failures there leave the transaction unusable anyway.
-
 ### Callbacks
 
 <a id="diff-cmp-calls-library"></a>

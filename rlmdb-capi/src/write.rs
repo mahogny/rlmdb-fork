@@ -546,12 +546,19 @@ pub unsafe extern "C" fn mdb_cursor_put(
             // keys and data" in the module documentation.
             let items_copy = (items.len() <= limits.multiple).then(|| items.to_vec());
             let items = items_copy.as_deref().unwrap_or(items);
-            let stored = w
-                .cursor_put_multiple(id, k, items, size, wflags)
-                .map_err(|e| e.to_err_code())?;
+            let result = w.cursor_put_multiple(id, k, items, size, wflags);
+            let stored = match &result {
+                Ok(stored) => *stored,
+                Err(_) => w.multiple_stored(),
+            };
+            if stored == 0 {
+                // With MDB_NOOVERWRITE, data[0] returns the existing item.
+                // SAFETY: data is writable (lmdb.h).
+                return unsafe { put_result(w, db, k, flags, data, result.map(|_| ())) };
+            }
             // As C does, store the count, and advance data[0] to the last
             // item stored. If not all items were stored, advance it to the
-            // first one that was not.
+            // first one that was not. That is the one that failed.
             let advanced = if stored == count { stored - 1 } else { stored };
             value.mv_data = value
                 .mv_data
@@ -560,7 +567,7 @@ pub unsafe extern "C" fn mdb_cursor_put(
                 .cast();
             // SAFETY: data points to an array of two values (lmdb.h).
             unsafe { (*data.add(1)).mv_size = stored };
-            return Ok(());
+            return result.map(|_| ()).map_err(|e| e.to_err_code());
         }
         if flags & MDB_RESERVE != 0 {
             let result = w

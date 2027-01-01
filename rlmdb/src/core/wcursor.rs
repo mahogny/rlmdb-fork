@@ -364,6 +364,14 @@ fn next_arena_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The `mx_dbflag` of every sub-cursor, as `mdb_xcursor_init1` sets it.
+///
+/// `DB_DUPDATA` makes a write through the sub-cursor leave the main DB
+/// alone (`mdb_cursor_touch`). The write through the main cursor has
+/// touched it, or the commit does. Without the flag the main DB would get
+/// its new pages earlier than in C, and so other page numbers.
+const SUB_DBFLAG: u8 = DB_VALID | DB_USRVALID | DB_DUPDATA;
+
 impl XState {
     /// `mdb_xcursor_init0`: the unpositioned sub-cursor of slot `slot` on
     /// `dbi`, ordering duplicates by `cmp`.
@@ -371,7 +379,7 @@ impl XState {
         XState {
             c: WCursor::new(dbi, DbRef::Sub(slot), C_SUB),
             db: Db::empty(0),
-            dbflag: 0,
+            dbflag: SUB_DBFLAG,
             cmp,
         }
     }
@@ -380,7 +388,7 @@ impl XState {
     fn reset(&mut self, dbi: usize, slot: usize, cmp: Comparator) {
         self.c.reset(dbi, DbRef::Sub(slot), C_SUB);
         self.db = Db::empty(0);
-        self.dbflag = 0;
+        self.dbflag = SUB_DBFLAG;
         self.cmp = cmp;
     }
 }
@@ -1787,7 +1795,7 @@ impl<'env> RwTxn<'env> {
             x.c.ki[0] = 0;
             x.c.subp = true;
         }
-        x.dbflag = DB_VALID | DB_USRVALID | DB_DUPDATA;
+        x.dbflag = SUB_DBFLAG;
         // `#if UINT_MAX < SIZE_MAX`: 8-byte integer duplicates.
         if x.cmp.is_int() && x.db.pad == 8 {
             x.cmp = Comparator::Clong;
@@ -1909,7 +1917,7 @@ impl<'env> RwTxn<'env> {
             // skip it.
             x.c.flags = C_SUB | C_INITIALIZED | (main_flags & C_DEL);
             x.c.ki[0] = 0;
-            x.dbflag = DB_VALID | DB_USRVALID | DB_DUPDATA;
+            x.dbflag = SUB_DBFLAG;
             x.cmp = sx.cmp;
         } else if !x.c.is_init() {
             return;

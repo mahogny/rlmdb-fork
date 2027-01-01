@@ -138,6 +138,8 @@ pub(crate) struct WriteState {
     /// its sequence number before the close. With these, a nested
     /// transaction that aborts can reopen the handles.
     pub(crate) dropped: Vec<(usize, DbiSlot, u32)>,
+    /// See [`RwTxn::multiple_stored`].
+    pub(crate) multiple_stored: usize,
     /// Spare byte buffers for the temporary pages and node data of puts
     /// and splits, see [`RwTxn::take_scratch`]. C uses `me_pbuf` and stack
     /// buffers for these. A nested transaction borrows them.
@@ -507,7 +509,7 @@ impl<'env> RwTxn<'env> {
             .skip(CORE_DBS as usize)
         {
             if e.state & DB_NEW != 0 {
-                registry.finish_new(i, keep, e.db.flags);
+                registry.finish_new(i, e.seq, keep, e.db.flags);
             }
         }
         if leaked_child {
@@ -822,12 +824,13 @@ impl<'env> RwTxn<'env> {
         let mut unused = None;
         for (i, slot) in slots.iter().enumerate().skip(CORE_DBS as usize) {
             match &slot.name {
+                None if self.core.slot_holds_changes(i, name) => {}
                 None => {
                     unused.get_or_insert(i);
                 }
                 Some(n) if &**n == name => {
                     drop(slots);
-                    if !self.core.adopt_registration(i, name) && flags & MDB_CREATE != 0 {
+                    if !self.core.adopt_registration(i, name)? && flags & MDB_CREATE != 0 {
                         // The database was dropped in this transaction
                         // while the name stayed open elsewhere. Create it
                         // again in this slot.
@@ -1364,6 +1367,7 @@ impl<'env> RwTxn<'env> {
         if flags.bits() & MDB_RESERVE != 0 {
             return Err(Error::einval());
         }
+        self.w.multiple_stored = 0;
         let count = items.len().checked_div(size).unwrap_or(0);
         let slot = self.cursor_slot(id)?;
         self.cursor_put_checked(
@@ -1372,6 +1376,20 @@ impl<'env> RwTxn<'env> {
             PutData::multiple(items, size, count),
             flags.bits() | MDB_MULTIPLE,
         )
+    }
+
+    /// How many items the last [`RwTxn::cursor_put_multiple`] stored before
+    /// it failed. It means nothing after one that succeeded.
+    ///
+    /// This is for the C API only. It is not part of the Rust API.
+    ///
+    /// Such a put stores item after item, and stops at the first that
+    /// fails. The transaction can stay usable, for example after
+    /// `MDB_KEYEXIST` with `MDB_NODUPDATA`. C reports the number in
+    /// `data[1].mv_size`.
+    #[doc(hidden)]
+    pub fn multiple_stored(&self) -> usize {
+        self.w.multiple_stored
     }
 
     fn cursor_put_checked(

@@ -757,6 +757,31 @@ static void test_cursors(void)
 	CHECK(m[1].mv_size == 300);
 	OK(mdb_cursor_count(c2, &cnt));
 	T("fixed: %zu values after adding 300 with 150 duplicates", cnt);
+	/* A put that stops at an item that exists reports the items stored
+	 * before it, and where it stopped. */
+	k = sv("g");
+	items[0] = 3;
+	d = bv(items, sizeof(items[0]));
+	OK(mdb_put(txn, fixed, &k, &d, 0));
+	items[0] = 9;
+	OK(mdb_put(txn, fixed, &k, &d, 0));
+	for (i = 0; i < 8; i++)
+		items[i] = (unsigned)(i + 1);
+	m[0] = bv(items, sizeof(items[0]));
+	m[1].mv_size = 8;
+	RC(mdb_cursor_put(c2, &k, m, MDB_MULTIPLE | MDB_NODUPDATA), MDB_KEYEXIST);
+	CHECK(m[1].mv_size == 2);
+	CHECK(m[0].mv_data == (void *)&items[2]);
+	OK(mdb_cursor_count(c2, &cnt));
+	CHECK(cnt == 4);
+	/* With MDB_NOOVERWRITE, a key that exists returns its data. */
+	m[0] = bv(items + 4, sizeof(items[0]));
+	m[1].mv_size = 2;
+	RC(mdb_cursor_put(c2, &k, m, MDB_MULTIPLE | MDB_NOOVERWRITE), MDB_KEYEXIST);
+	CHECK(m[1].mv_size == 0);
+	CHECK(m[0].mv_data != (void *)(items + 4));
+	CHECK(*(unsigned *)m[0].mv_data == 1);
+	k = sv("f");
 	OK(mdb_cursor_get(c2, &k, &d, MDB_FIRST));
 	OK(mdb_cursor_get(c2, &k, &d, MDB_GET_MULTIPLE));
 	T("MDB_GET_MULTIPLE: %zu bytes, first %u", d.mv_size, *(unsigned *)d.mv_data);
@@ -2113,6 +2138,17 @@ static void test_copy(const char *name)
 	RC(mdb_env_copy(env, dst), COMPAT_EEXIST);
 	RC(mdb_env_copyfd(env, COMPAT_NO_FILEHANDLE), NO_FILE_ERROR);
 	RC(mdb_env_copyfd2(env, COMPAT_NO_FILEHANDLE, MDB_CP_COMPACT), NO_FILE_ERROR);
+#ifndef _WIN32
+	{
+		/* A compacting copy to a pipe that nobody reads. It must not
+		 * raise SIGPIPE, whose default action ends the process. */
+		int ends[2];
+		CHECK(pipe(ends) == 0);
+		close(ends[0]);
+		RC(mdb_env_copyfd2(env, ends[1], MDB_CP_COMPACT), EPIPE);
+		close(ends[1]);
+	}
+#endif
 	snprintf(dst, sizeof(dst), "%s/%s-compact", scratch, name);
 	mkdir(dst, 0775);
 	OK(mdb_env_copy2(env, dst, MDB_CP_COMPACT));

@@ -565,7 +565,7 @@ impl<'env> RwTxn<'env> {
         let mut first = true;
         loop {
             let item = data.item(mcount);
-            let (done_rc, did_insert_data) = self.put_item(
+            let put = self.put_item(
                 mc,
                 &db,
                 key,
@@ -574,9 +574,18 @@ impl<'env> RwTxn<'env> {
                 insert_key,
                 insert_data,
                 first,
-            )?;
-            insert_data = did_insert_data;
-            if let Some(rc) = done_rc {
+            );
+            let done = match put {
+                Ok((None, did_insert_data)) => {
+                    insert_data = did_insert_data;
+                    None
+                }
+                Ok((Some(rc), _)) => Some(rc),
+                Err(e) => Some(Err(e)),
+            };
+            if let Some(rc) = done {
+                // The items before this one stay stored, also if it failed.
+                self.w.multiple_stored = mcount;
                 return rc.map(|()| mcount);
             }
             if insert_data {
@@ -1186,7 +1195,12 @@ impl<'env> RwTxn<'env> {
                 *flags |= u32::from(F_DUPDATA | F_SUBDATA);
                 return Ok(DupStep::PutSub);
             } else {
-                // Data is on sub-page.
+                // Data is on sub-page. A damaged node can be shorter than the
+                // header of one. MDB_CURRENT gets here without the check
+                // that a search makes.
+                if olddata.len() < l.page_hdr {
+                    return Err(corrupted());
+                }
                 let mut fits = *flags == MDB_CURRENT;
                 if fits && !self.current_dup_fits(mc, olddata, item.size) {
                     // C writes the new item in place. If it does not fit,

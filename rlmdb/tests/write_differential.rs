@@ -704,6 +704,36 @@ fn diff_parent_cursors_in_children() {
     );
 }
 
+/// Page numbers after a write that only a sub-cursor makes.
+///
+/// The first put into an empty database creates its root. That marks the
+/// database as changed, but does not touch the main DB. The delete of a
+/// duplicate then writes through the sub-cursor. That must not touch the
+/// main DB either (`XState`, `mx_dbflag`). The main DB then gets its new
+/// page at commit, as in C. The large items after that show the order in
+/// which pages were handed out.
+#[test]
+fn diff_sub_cursor_leaves_main_db_alone() {
+    let c = require_c!();
+    let p = Profile::new(MDB_DUPSORT, 0);
+    let mut ops: Vec<String> = [
+        "tc",
+        "p:61616161:31313131:0",
+        "p:61616161:32323232:0",
+        "g:0:0",
+        "cd:0:0",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for fill in *b"xyzwv" {
+        ops.push(format!("p:62626262:{}:0", hex(&[fill; 500])));
+    }
+    let o = C09::with_page_size(c, 4096);
+    let r = differential::run_round(&o, &p, 1, Ops::List(ops), "sub-cursor");
+    assert_eq!(r, Round::Same);
+}
+
 /// A scripted round: nested transactions around bulk loads, drops and
 /// clears in children, and cursor moves in between.
 #[test]

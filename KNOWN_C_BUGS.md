@@ -119,6 +119,9 @@ leave the rest to the section.
 | [86](#row-86) | 0.9 `MDB_WRITEMAP` on Windows | A synced commit may not be durable yet. | Flushes the file. | None |
 | [87](#row-87) | `mdb_txn_commit2` | A failed nested commit can free the handle despite `MDB_TXN_KEEP`. | Keeps it. | None |
 | [88](#row-88) | `mdb_txn_commit2` in `lmdb.h` | Says that a failed commit always keeps the handle. | Does what C's code does. | None |
+| [89](#row-89) | `mdb_dbi_open` | A reused handle slot loses changes and frees pages in use. | Keeps the slot, or fails. | None |
+| [90](#row-90) | `mdb_page_alloc` | Reads node 0 of an empty free-DB leaf. | Reclaims nothing. | None |
+| [91](#row-91) | `mdb_txn_commit`, nested | `DB_NEW` outlives a drop in the child. | Clears it. | None |
 
 ## Details
 
@@ -818,9 +821,11 @@ of the cursor again. Two cases are known:
 * A delete moves a cursor onto a key with a single item. Then another
   cursor gives that key a second item.
 
-An `MDB_GET_CURRENT` in between clears the mark.
+An `MDB_GET_CURRENT` in between clears the mark. `MDB_FIRST_DUP` does not,
+so `MDB_NEXT` after a delete and an `MDB_FIRST_DUP` returns the first item
+again.
 
-**What rlmdb does.** Only the cursors that the delete moved onto a node
+**What rlmdb does.** `MDB_FIRST_DUP` and `MDB_LAST_DUP` clear the mark. Only the cursors that the delete moved onto a node
 get the mark. `xcursor_init2` sets the flags of the sub-cursor anew. It
 sets `C_DEL` only if the main cursor itself sits before the item after a
 delete. A move that enters a sub-cursor that a failed search reset also
@@ -3606,6 +3611,76 @@ freed.
 freed. The header is shipped unmodified.
 
 **Interop impact.** None.
+
+<a id="row-89"></a>
+### Row 89: A reused handle slot loses changes and frees pages in use
+
+**Where in C.** `mdb.c`, `mdb_dbi_open`. It gives a new handle the first
+slot without a name, and overwrites the transaction's record of that slot
+(`mt_dbs[slot]`).
+
+**What C does.** The record of a changed database is only in the
+transaction until the commit writes it to the main DB. Its slot can become
+free before that:
+
+* A nested transaction drops the database and then aborts
+  ([row 20](#row-20)).
+* The program closes the handle with `mdb_dbi_close`. `lmdb.h` forbids
+  this.
+
+If the transaction then opens another database, that one gets the slot,
+and the changed record is gone. The commit succeeds. The main DB still
+holds the old record. It names pages that the transaction has put on the
+free list. Later commits overwrite them, and the first database is
+corrupt.
+
+**What rlmdb does.** A slot is not given to another database while the
+transaction, or an ancestor of it, holds such a record in it. In the first
+case the commit then writes the changes. In the second case it fails with
+`MDB_BAD_DBI`, as it does without the other database. Another transaction
+may have taken the slot meanwhile. Opening that database in the changing
+transaction then fails with `MDB_BAD_DBI`.
+
+**Interop impact.** None. Handles are per process, and rlmdb writes the
+file that C writes when the slot is not reused.
+
+<a id="row-90"></a>
+### Row 90: The first free-list record reads a node that is not there
+
+**Where in C.** `mdb.c`, `mdb_page_alloc`, called from
+`mdb_freelist_save`.
+
+**What C does.** The free DB is empty, and its first record needs overflow
+pages. The commit creates the root leaf of the free DB, and then allocates
+the overflow pages. That allocation looks for free pages in the free DB.
+It positions a cursor on the first node of the new leaf, which has none.
+C reads the node anyway, from a page that is mostly zeros. It takes it for
+a record without pages, and goes on.
+
+**What rlmdb does.** An empty leaf has nothing to reclaim. The search ends
+there.
+
+**Interop impact.** None. Both allocate the overflow pages at the end of
+the file.
+
+<a id="row-91"></a>
+### Row 91: The mark of a new database outlives its drop in a child
+
+**Where in C.** `mdb.c`, `mdb_txn_commit` of a nested transaction. It
+keeps `DB_NEW` in the flags of the parent
+(`x = parent->mt_dbflags[i] & DB_NEW`).
+
+**What C does.** The parent creates a database, and the child drops it and
+commits. The slot of the handle is free then. The flag `DB_NEW` stays on
+it in the parent. Another transaction can open another database in that
+slot. When the parent ends, it takes that handle for the one it created.
+An abort closes it. A commit gives it the flags of the dropped database.
+
+**What rlmdb does.** The mark goes with the database. At the end of a
+transaction, only a handle that still is the one it created is published
+or closed.
+
+**Interop impact.** None. Handles are per process.
 
 ## LMDB 1.0
 

@@ -925,3 +925,273 @@ fn cursor_ids_of_an_ended_transaction_are_refused() {
         txn.commit().unwrap();
     }
 }
+
+/// Creates database `name` with `n` records of 1000 bytes `fill`.
+fn fill_db(env: &Environment, name: &str, n: u32, fill: u8) -> Dbi {
+    let db = env.create_db(Some(name), DatabaseFlags::CREATE).unwrap();
+    let mut txn = env.begin_rw_txn().unwrap();
+    put_all(&mut txn, db, n, fill);
+    txn.commit().unwrap();
+    db
+}
+
+fn put_all(txn: &mut rlmdb::RwTxn<'_>, db: Dbi, n: u32, fill: u8) {
+    for k in 0..n {
+        txn.put(db, &k.to_be_bytes(), &[fill; 1000], WriteFlags::empty())
+            .unwrap();
+    }
+}
+
+/// Checks that `name` holds the records of [`fill_db`].
+///
+/// Before that, it overwrites another database many times. A page that the
+/// free list holds although `name` uses it is then overwritten too.
+fn check_db(env: &Environment, name: &str, n: u32, fill: u8) {
+    let other = env.create_db(Some("other"), DatabaseFlags::CREATE).unwrap();
+    for i in 0..300u32 {
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.put(other, &i.to_be_bytes(), &[9; 1000], WriteFlags::empty())
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let txn = env.begin_ro_txn().unwrap();
+    let db = txn.open_db(Some(name)).unwrap();
+    for k in 0..n {
+        let v = txn.get(db, &k.to_be_bytes()).unwrap();
+        assert_eq!(v, Some(&[fill; 1000][..]), "{name}, key {k}");
+    }
+}
+
+/// A nested transaction drops a database that its parent has changed, opens
+/// another one, and aborts. The other database must not get the slot of
+/// the first. The changes of the parent were lost with it, and its commit
+/// left freed pages in use (KNOWN_C_BUGS.md row 89).
+#[test]
+fn a_slot_with_changes_of_the_parent_is_not_reused() {
+    for reopen in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let a = fill_db(&env, "a", 100, 1);
+        let b = fill_db(&env, "b", 100, 1);
+        env.close_db(b);
+        let mut txn = env.begin_rw_txn().unwrap();
+        put_all(&mut txn, a, 100, 2);
+        let mut child = txn.begin_nested_txn().unwrap();
+        child.drop_db(a).unwrap();
+        let in_child = child.open_db(Some("b")).unwrap();
+        assert_ne!(in_child, a);
+        child.abort();
+        if reopen {
+            assert_ne!(txn.open_db(Some("b")).unwrap(), a);
+        }
+        assert_eq!(
+            txn.get(a, &0u32.to_be_bytes()).unwrap(),
+            Some(&[2; 1000][..])
+        );
+        txn.commit().unwrap();
+        check_db(&env, "a", 100, 2);
+    }
+}
+
+/// The handle of a changed database is closed, and the same transaction
+/// opens or creates another one. The commit must fail, as it does without
+/// the second database. It must not lose the changes in silence
+/// (KNOWN_C_BUGS.md row 89).
+#[test]
+fn a_closed_handle_with_changes_fails_the_commit() {
+    for create in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let a = fill_db(&env, "a", 100, 1);
+        if !create {
+            let b = fill_db(&env, "b", 1, 1);
+            env.close_db(b);
+        }
+        let mut txn = env.begin_rw_txn().unwrap();
+        put_all(&mut txn, a, 100, 2);
+        env.close_db(a);
+        let b = if create {
+            txn.create_db(Some("b"), DatabaseFlags::CREATE)
+        } else {
+            txn.open_db(Some("b"))
+        };
+        assert_ne!(b.unwrap(), a);
+        let rc = txn.commit();
+        assert!(
+            matches!(rc, Err(rlmdb::Error::Mdb(rlmdb::MdbError::BadDbi))),
+            "{rc:?}"
+        );
+        check_db(&env, "a", 100, 1);
+    }
+}
+
+/// As above, but another transaction takes the slot of the closed handle.
+/// Opening its database is then refused.
+#[test]
+fn a_slot_taken_by_a_reader_does_not_hide_changes() {
+    let dir = common::tempdir();
+    let env = env(dir.path());
+    let a = fill_db(&env, "a", 100, 1);
+    let b = fill_db(&env, "b", 1, 1);
+    env.close_db(b);
+    let mut txn = env.begin_rw_txn().unwrap();
+    put_all(&mut txn, a, 100, 2);
+    env.close_db(a);
+    let reader = env.begin_ro_txn().unwrap();
+    assert_eq!(reader.open_db(Some("b")).unwrap(), a);
+    drop(reader);
+    assert!(txn.open_db(Some("b")).is_err());
+    assert!(txn.commit().is_err());
+    check_db(&env, "a", 100, 1);
+}
+
+/// A nested transaction drops a database that its parent created. A reader
+/// then opens another database in the free slot. The end of the parent must
+/// leave that handle alone (KNOWN_C_BUGS.md row 91).
+#[test]
+fn a_dropped_new_database_leaves_no_mark_on_its_slot() {
+    for commit in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let z = fill_db(&env, "z", 1, 7);
+        env.close_db(z);
+        let mut txn = env.begin_rw_txn().unwrap();
+        let x = txn
+            .create_db(Some("x"), DatabaseFlags::CREATE | DatabaseFlags::DUP_SORT)
+            .unwrap();
+        let mut child = txn.begin_nested_txn().unwrap();
+        child.drop_db(x).unwrap();
+        child.commit().unwrap();
+        let reader = env.begin_ro_txn().unwrap();
+        let z = reader.open_db(Some("z")).unwrap();
+        assert_eq!(z, x, "the test needs the same slot");
+        drop(reader);
+        if commit {
+            txn.commit().unwrap();
+        } else {
+            txn.abort();
+        }
+        let reader = env.begin_ro_txn().unwrap();
+        let v = reader.get(z, &0u32.to_be_bytes()).unwrap();
+        assert_eq!(v, Some(&[7; 1000][..]), "commit {commit}");
+        assert_eq!(reader.db_flags(z).unwrap(), DatabaseFlags::empty());
+    }
+}
+
+/// The free DB is empty, and the first record of freed pages needs an
+/// overflow page. Allocating that page looks for free pages in the free DB,
+/// which is then a leaf without a node. The commit failed with
+/// `MDB_CORRUPTED` (KNOWN_C_BUGS.md row 90).
+#[test]
+fn the_first_free_list_record_may_need_an_overflow_page() {
+    for format in [rlmdb::Format::V09, rlmdb::Format::V10] {
+        let dir = common::tempdir();
+        let mut b = Environment::builder();
+        b.format(format)
+            .map_size(150 << 20)
+            .flags(EnvironmentFlags::NO_SYNC);
+        let env = b.open(dir.path()).unwrap();
+        // Two commits that free no page.
+        for _ in 0..2 {
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.clear_db(Dbi::MAIN).unwrap();
+            txn.commit().unwrap();
+        }
+        // Enough freed pages for a record that does not fit a node.
+        let pages = env.page_size() / 8;
+        let value = vec![7u8; env.page_size() / 2 * 3];
+        let mut txn = env.begin_rw_txn().unwrap();
+        for i in 0..pages as u32 {
+            txn.put(Dbi::MAIN, &i.to_be_bytes(), &value, WriteFlags::empty())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.clear_db(Dbi::MAIN).unwrap();
+        txn.put(Dbi::MAIN, b"k", b"v", WriteFlags::empty()).unwrap();
+        txn.commit().unwrap();
+        // The record is readable: the next writer reclaims from it.
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.put(Dbi::MAIN, b"l", &value, WriteFlags::empty())
+            .unwrap();
+        txn.commit().unwrap();
+        let txn = env.begin_ro_txn().unwrap();
+        assert_eq!(txn.get(Dbi::MAIN, b"k").unwrap(), Some(&b"v"[..]));
+    }
+}
+
+/// `MDB_FIRST_DUP` or `MDB_LAST_DUP` after a delete through the cursor. The
+/// mark of the delete is about the old position. `MDB_NEXT` must move on,
+/// and not return the same item again (KNOWN_C_BUGS.md row 29).
+#[test]
+fn next_after_a_delete_and_a_move_in_the_duplicates() {
+    for (op, at, next) in [
+        (CursorOp::LastDup, item("a", "3"), item("b", "1")),
+        (CursorOp::FirstDup, item("a", "2"), item("a", "3")),
+    ] {
+        let dir = common::tempdir();
+        let env = env(dir.path());
+        let mut txn = env.begin_rw_txn().unwrap();
+        let db = dupsort_txn_db(&mut txn);
+        for (k, d) in [(b"a", b"1"), (b"a", b"2"), (b"a", b"3"), (b"b", b"1")] {
+            txn.put(db, k, d, WriteFlags::empty()).unwrap();
+        }
+        let c = txn.open_cursor(db).unwrap();
+        assert_eq!(get(&mut txn, c, CursorOp::First), item("a", "1"));
+        txn.cursor_del(c, WriteFlags::empty()).unwrap();
+        // C returns only the data for these two. The key is ours.
+        assert_eq!(get(&mut txn, c, op), at, "{op:?}");
+        assert_eq!(get(&mut txn, c, CursorOp::Next), next, "{op:?}");
+    }
+}
+
+/// A damaged node says that it holds duplicates, and its data is shorter
+/// than the header of a sub-page. `MDB_CURRENT` writes to it without a
+/// search. It must fail and not panic.
+#[test]
+fn current_on_a_node_with_a_truncated_sub_page() {
+    for (format, len) in [
+        (rlmdb::Format::V09, 0u16),
+        (rlmdb::Format::V09, 15),
+        (rlmdb::Format::V10, 0),
+        (rlmdb::Format::V10, 23),
+    ] {
+        let dir = common::tempdir();
+        let open = || {
+            let mut b = Environment::builder();
+            b.format(format)
+                .map_size(1 << 20)
+                .flags(EnvironmentFlags::NO_SYNC);
+            b.open(dir.path()).unwrap()
+        };
+        {
+            let env = open();
+            let db = env.create_db(None, DatabaseFlags::DUP_SORT).unwrap();
+            let mut txn = env.begin_rw_txn().unwrap();
+            for d in [b"v1", b"v2"] {
+                txn.put(db, b"kkkk", d, WriteFlags::empty()).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        // A node is: data size (4 bytes), flags (2), key size (2), key.
+        let path = dir.path().join("data.mdb");
+        let mut file = std::fs::read(&path).unwrap();
+        let mut hits = 0;
+        for i in 0..file.len() - 12 {
+            if &file[i + 8..i + 12] == b"kkkk" && file[i + 4] == 4 && file[i + 6] == 4 {
+                file[i..i + 2].copy_from_slice(&len.to_ne_bytes());
+                hits += 1;
+            }
+        }
+        assert!(hits > 0);
+        std::fs::write(&path, &file).unwrap();
+        let env = open();
+        let mut txn = env.begin_rw_txn().unwrap();
+        let db = txn.open_db(None).unwrap();
+        let c = txn.open_cursor(db).unwrap();
+        // This fails on the damage too, but leaves the cursor on the node.
+        let _ = txn.cursor_get(c, Some(b"kkkk"), None, CursorOp::Set);
+        let rc = txn.cursor_put(c, b"kkkk", b"v3", WriteFlags::CURRENT);
+        assert!(rc.is_err(), "{format:?}, {len} bytes");
+    }
+}

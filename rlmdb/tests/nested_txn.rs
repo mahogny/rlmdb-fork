@@ -890,7 +890,7 @@ fn new_database_record_goes_where_c_puts_it_in_unsorted_main() {
 /// What the abort of row 19 still does in a nested transaction.
 ///
 /// The child creates a database, so it exists only because of the child.
-/// Its first handle is closed and that slot is reused. The child then
+/// Its first handle is closed, and a reader takes that slot. The child then
 /// opens the database again, and the handle is registered without
 /// `DB_NEW`. That handle is closed when the child aborts. Otherwise it
 /// would name nothing, and `create_db` in the parent would return it.
@@ -908,9 +908,11 @@ fn child_abort_closes_the_handle_of_a_database_only_the_child_had() {
         let mut c = t.begin_nested_txn().unwrap();
         let x1 = c.create_db(Some("x"), DatabaseFlags::CREATE).unwrap();
         env.close_db(x1);
-        // "y" takes the slot. So "x" is found in the main DB and registered
-        // in another slot, as a database that existed before.
-        assert_eq!(c.open_db(Some("y")).unwrap(), x1);
+        // A reader opens "y" in the slot. So "x" is found in the main DB and
+        // registered in another slot, as a database that existed before.
+        let r = env.begin_ro_txn().unwrap();
+        assert_eq!(r.open_db(Some("y")).unwrap(), x1);
+        drop(r);
         let x2 = c.open_db(Some("x")).unwrap();
         assert_ne!(x2, x1);
         c.abort();

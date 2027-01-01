@@ -374,6 +374,13 @@ impl<'env> RwTxn<'env> {
                 }
             }
             let first = op == CursorOp::First;
+            // The free DB can be a single leaf without a node. The commit
+            // makes it so before it allocates the overflow pages of the
+            // first record. There is nothing to reclaim then. C reads node
+            // 0 of that leaf (KNOWN_C_BUGS.md row 90).
+            if first && free.db.root != P_INVALID && core.page(free.db.root)?.num_keys() == 0 {
+                break;
+            }
             let kv = match op {
                 CursorOp::First => cursor_first(core, &mut m2, None),
                 CursorOp::SetRange => cursor_set(

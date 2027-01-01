@@ -164,7 +164,14 @@ impl DbiRegistry {
 
     /// `mdb_dbis_update` for one `DB_NEW` slot: publish it with `flags`
     /// (commit) or close it (abort).
-    pub(crate) fn finish_new(&self, i: usize, keep: bool, flags: u16) {
+    ///
+    /// `seq` is the sequence number under which the transaction created the
+    /// database. If the slot has another one by now, the handle was closed,
+    /// and the slot may belong to another database. It is then left alone.
+    pub(crate) fn finish_new(&self, i: usize, seq: u32, keep: bool, flags: u16) {
+        if self.seq_of(i) != seq {
+            return;
+        }
         if keep {
             let mut slots = self.write();
             if let Some(slot) = slots.get_mut(i) {
@@ -596,12 +603,13 @@ impl TxnCore<'_> {
         let mut unused = None;
         for (i, slot) in slots.iter().enumerate().skip(CORE_DBS as usize) {
             match &slot.name {
+                None if self.slot_holds_changes(i, name) => {}
                 None => {
                     unused.get_or_insert(i);
                 }
                 Some(n) if &**n == name => {
                     drop(slots);
-                    self.adopt_registration(i, name);
+                    self.adopt_registration(i, name)?;
                     return Ok(Dbi(i as u32));
                 }
                 Some(_) => {}
@@ -654,6 +662,32 @@ impl TxnCore<'_> {
             name_id: name_id(name),
         };
         Ok(Dbi(i as u32))
+    }
+
+    /// The [`name_id`] of the database that this transaction has changed
+    /// through DBI slot `i`, if its view of the slot holds such changes.
+    pub(crate) fn changes_in_slot(&self, i: usize) -> Option<u64> {
+        let changed = DB_VALID | DB_DIRTY;
+        let dbs = self.dbs.borrow();
+        let e = dbs.get(i).filter(|e| e.state & changed == changed)?;
+        Some(e.name_id)
+    }
+
+    /// Whether the free DBI slot `i` must not be given to database `name`.
+    ///
+    /// That is so if this transaction, or an ancestor of it, has changed
+    /// another database through the slot, and the handle was closed since.
+    /// The changed record is only in the view of the slot, and the commit
+    /// writes it back from there. A new view would replace it. The old
+    /// record in the main DB would then name pages that the transaction
+    /// has freed (`KNOWN_C_BUGS.md` row 89).
+    pub(crate) fn slot_holds_changes(&self, i: usize, name: &[u8]) -> bool {
+        let id = name_id(name);
+        self.changes_in_slot(i).is_some_and(|held| held != id)
+            || self
+                .held_slots
+                .iter()
+                .any(|&(s, held)| s == i && held != id)
     }
 
     /// Reopens `name` when it is not open in the environment but this
@@ -711,19 +745,28 @@ impl TxnCore<'_> {
     /// A view of a database that this transaction dropped, or of another
     /// name, is forgotten. The handle is then looked at afresh when it is
     /// used, and the function returns `false`.
-    pub(crate) fn adopt_registration(&self, i: usize, name: &[u8]) -> bool {
+    ///
+    /// The exception is a view of another name that holds changes of this
+    /// transaction ([`TxnCore::slot_holds_changes`]). Another transaction
+    /// took the slot after the handle was closed. Forgetting the view would
+    /// lose the changes, so the result is `MDB_BAD_DBI`. The commit fails
+    /// with the same error.
+    pub(crate) fn adopt_registration(&self, i: usize, name: &[u8]) -> Result<bool> {
         let seq = self.env.dbis.seq_of(i);
         let mut dbs = self.dbs.borrow_mut();
         let e = &mut dbs[i];
         if e.state == 0 || e.seq == seq {
-            return true;
+            return Ok(true);
         }
         if e.state & DB_VALID != 0 && e.name_id == name_id(name) {
             e.seq = seq;
-            return true;
+            return Ok(true);
+        }
+        if e.state & (DB_VALID | DB_DIRTY) == DB_VALID | DB_DIRTY {
+            return Err(MdbError::BadDbi.into());
         }
         *e = TxnDb::UNKNOWN;
-        false
+        Ok(false)
     }
 
     /// `mdb_set_compare` or `mdb_set_dupsort` called with a transaction.

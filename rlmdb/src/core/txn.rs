@@ -193,6 +193,12 @@ pub(crate) struct TxnCore<'env> {
     /// For a nested transaction: the dirty and spilled pages of its parent,
     /// grandparent, …, nearest first. They are consulted after its own.
     pub(crate) parents: Vec<Layer>,
+    /// For a nested transaction: the DBI slots in which an ancestor has
+    /// changes that it has not written back yet, each with the [`name_id`]
+    /// of the changed database. See [`TxnCore::slot_holds_changes`].
+    ///
+    /// [`name_id`]: crate::core::dbi::name_id
+    pub(crate) held_slots: Vec<(usize, u64)>,
     /// The number of pages that a write transaction and its committed
     /// children allocated so far. Each run is counted once. It is part of
     /// [`TxnCore::walk_limit`].
@@ -225,6 +231,7 @@ impl<'env> TxnCore<'env> {
             dirty: DirtyPages::new(),
             spilled: SpillSet::new(),
             parents: Vec::new(),
+            held_slots: Vec::new(),
             allocations: 0,
         }
     }

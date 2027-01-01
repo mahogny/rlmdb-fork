@@ -454,6 +454,10 @@ impl<'txn> RoCursor<'txn> {
         if mx.flags & C_INITIALIZED == 0 {
             return Err(Error::einval());
         }
+        // A mark of an earlier delete is about the old position. C keeps
+        // it, and the next MDB_NEXT can then return the item again
+        // (KNOWN_C_BUGS.md row 29).
+        mx.flags &= !C_DEL;
         let dup = if first {
             cursor_first(self.txn, mx, None)?
         } else {
