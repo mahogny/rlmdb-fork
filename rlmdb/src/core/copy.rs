@@ -70,6 +70,7 @@ use crate::core::dbi::Dbi;
 use crate::core::env::Environment;
 use crate::core::freelist::next_txnid_key;
 use crate::core::page_ops;
+use crate::core::registry::NO_OWNER;
 use crate::core::txn::{RoTxn, Transaction, TxnCore};
 use crate::error::{Error, MdbError, Result};
 use crate::format::layout::{Format, Layout, OverflowRef, META_MAPSIZE, META_SIZE, META_TXNID};
@@ -212,7 +213,7 @@ impl Environment {
                 // read the newest meta page that we copy.
                 let _writers = match self.local_shared() {
                     Some(local) => {
-                        let writer = local.lock_writer();
+                        let writer = local.lock_writer(NO_OWNER);
                         local.adopt_txnid(&writer, self.pick_meta()?.txnid);
                         Some(writer)
                     }
@@ -248,7 +249,7 @@ impl Environment {
         let l = self.layout();
         let txn = self.begin_ro_txn()?;
         let core = txn.core();
-        let mut w = CopyWriter::new(out, ps, l, core.next_pgno);
+        let mut w = CopyWriter::new(out, ps, l, core.page_limit());
 
         // Meta page 0: a new environment (mdb_env_init_meta0), with the
         // source's recorded map address.
@@ -408,8 +409,9 @@ struct CopyWriter<'o, W: Write> {
     /// limit, so a corrupt sub-DB record that points back up the tree
     /// overflows its stack.
     nesting: usize,
-    /// The `mt_next_pgno` of the source snapshot. A copy that writes each
-    /// reachable page once stays below it.
+    /// The number of pages of the source snapshot
+    /// ([`TxnCore::page_limit`](crate::core::txn::TxnCore::page_limit)). A
+    /// copy that writes each reachable page once stays below it.
     ///
     /// A corrupt tree may share pages or reach them again, through a child
     /// that points back up. Such pages would be written again and again.

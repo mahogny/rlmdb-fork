@@ -67,7 +67,7 @@
 use std::sync::Arc;
 
 use crate::consts::*;
-use crate::core::dbi::{name_id, Dbi, TxnDb, DB_DIRTY, DB_NEW, DB_VALID};
+use crate::core::dbi::{name_id, TxnDb, DB_DIRTY, DB_NEW, DB_STALE, DB_VALID};
 use crate::core::dirty::{DirtyPages, Layer, SpillSet};
 use crate::core::txn::TxnCore;
 use crate::core::txn_rw::{RwTxn, WriteState, TXN_ERROR, TXN_FINISHED, TXN_HAS_CHILD};
@@ -380,21 +380,40 @@ impl<'env> RwTxn<'env> {
             for (i, e) in child_dbs.iter().enumerate().skip(CORE_DBS as usize) {
                 // A handle that the parent has too was opened before.
                 let inherited = p.dbs[i].state & DB_VALID != 0 && p.dbs[i].name_id == e.name_id;
-                if !inherited && self.core.put_in_held_slot(i, e) {
-                    registry.close(Dbi(i as u32));
+                if inherited {
+                    continue;
+                }
+                if let Some(seq) = self.core.put_in_held_slot(i, e) {
+                    registry.close_at(i, seq);
                 }
             }
             drop(child_dbs);
-            let child_dbs = self.core.dbs.get_mut();
             // Reopen the handles that the child closed with drop_db,
             // because the drop is undone. C would leave the parent unable
             // to commit its changes to that DB (KNOWN_C_BUGS.md row 20).
+            let mut done: Vec<(usize, u64)> = Vec::new();
             for (i, slot, _) in std::mem::take(&mut self.w.dropped) {
                 let pe = &mut p.dbs[i];
-                // Only a handle of the database that the parent has a view
-                // of. That is the first drop of that name. Later drops are
-                // of databases that the child created again.
-                let same = slot.name.as_deref().map(name_id) == Some(pe.name_id);
+                let id = slot.name.as_deref().map_or(0, name_id);
+                if done.contains(&(i, id)) {
+                    continue;
+                }
+                done.push((i, id));
+                // Only the first drop of a name counts. Later drops are of
+                // databases that the child created again. Their comparison
+                // functions are not those of the parent.
+                //
+                // The parent may not have used the handle yet. It was open
+                // for every transaction, so it is reopened too, unless
+                // the slot is kept for another database, or the name is
+                // open in another slot by now.
+                if pe.state == 0 && slot.valid {
+                    if !self.core.slot_held_for_other(i, id) {
+                        registry.reopen_unused(i, slot);
+                    }
+                    continue;
+                }
+                let same = id == pe.name_id;
                 // `slot` still says whether the handle was published. If it
                 // was not, this or an outer transaction created the
                 // database. An outer one did if the view of the parent is
@@ -407,23 +426,28 @@ impl<'env> RwTxn<'env> {
                     pe.seq = seq;
                 }
             }
+            let child_dbs = self.core.dbs.get_mut();
             for (i, (pe, ce)) in p.dbs.iter_mut().zip(child_dbs.iter()).enumerate() {
                 if pe.state == 0 {
                     continue;
                 }
-                let seq = registry.seq_of(i);
-                if pe.state & DB_VALID != 0
-                    && pe.seq != seq
-                    && registry
-                        .name_of(i)
-                        .is_some_and(|n| name_id(&n) == pe.name_id)
-                {
+                let again = registry
+                    .name_of(i)
+                    .filter(|(name, seq)| *seq != pe.seq && name_id(name) == pe.name_id);
+                if let Some((_, seq)) = again.filter(|_| pe.state & DB_VALID != 0) {
                     // The child opened the parent's database again in a
                     // new generation of the slot, for example after
                     // dropping it. The handle stays usable, as in C. There
                     // the child bumped the sequence number in the
                     // `mt_dbiseqs` of its parent.
+                    //
+                    // Without changes, the view may be out of date. The
+                    // parent may have dropped the database through a
+                    // handle in another slot. So its record is read again.
                     pe.seq = seq;
+                    if pe.state & DB_DIRTY == 0 {
+                        pe.state |= DB_STALE;
+                    }
                 } else if ce.state != 0 && ce.seq == pe.seq {
                     // Comparators set during the child are
                     // environment-wide in C, because `mdb_set_compare`

@@ -78,7 +78,7 @@ use crate::core::dbi::{init_txn_dbs, Dbi, TxnDb, DB_USRVALID, DB_VALID};
 use crate::core::dirty::{DirtyPages, Layer, PageSlot, SpillSet};
 use crate::core::env::{pick_index, Environment, Pick, WriterMutex};
 use crate::core::reader::{LocalSlot, LockRegion, ReaderTable};
-use crate::core::registry::LocalShared;
+use crate::core::registry::{LocalShared, NO_OWNER};
 use crate::core::Stat;
 use crate::error::{Error, MdbError, Result};
 use crate::flags::DatabaseFlags;
@@ -200,8 +200,8 @@ pub(crate) struct TxnCore<'env> {
     /// [`name_id`]: crate::core::dbi::name_id
     pub(crate) held_slots: Vec<(usize, u64)>,
     /// The number of pages that a write transaction and its committed
-    /// children allocated so far. Each run is counted once. It is part of
-    /// [`TxnCore::walk_limit`].
+    /// children allocated so far. It is part of [`TxnCore::walk_limit`] and
+    /// [`TxnCore::page_limit`].
     pub(crate) allocations: u64,
 }
 
@@ -319,16 +319,49 @@ impl<'env> TxnCore<'env> {
     /// How many leaf pages a cursor may step onto in one direction before
     /// its walk counts as a walk over a damaged tree ([`Walk`]).
     ///
-    /// The limit is the number of pages of the snapshot, plus the
-    /// allocations of a write transaction. Each allocation may put a leaf
+    /// The limit is the number of pages of the snapshot, plus the pages
+    /// that a write transaction allocated. Each of those may put a leaf
     /// ahead of a walking cursor again. No sound tree has more leaves than
     /// the snapshot has pages. A damaged tree overshoots the limit by
     /// powers of the fan-out.
+    ///
+    /// This is the quick form, for every step. It trusts the page count of
+    /// the meta page. [`TxnCore::walk_too_long`] also checks the size of the
+    /// file.
     ///
     /// [`Walk`]: crate::core::cursor::Walk
     #[inline]
     pub(crate) fn walk_limit(&self) -> u64 {
         self.next_pgno.saturating_add(self.allocations)
+    }
+
+    /// Whether a walk that made `steps` steps is over a damaged tree.
+    ///
+    /// A damaged meta page can claim far more pages than the file has. A
+    /// small file could then keep a walk going for hours. So every
+    /// [`WALK_CHECK`] steps, the limit is computed from
+    /// [`TxnCore::page_limit`] instead. That may ask for the size of the
+    /// file, which would be too slow for every step.
+    #[inline]
+    pub(crate) fn walk_too_long(&self, steps: u64) -> bool {
+        steps >= self.walk_limit()
+            || (steps % WALK_CHECK == WALK_CHECK - 1 && self.past_file(steps))
+    }
+
+    #[cold]
+    fn past_file(&self, steps: u64) -> bool {
+        steps >= self.page_limit().saturating_add(self.allocations)
+    }
+
+    /// The most pages that the trees of this snapshot can have together.
+    ///
+    /// Each page is below `mt_next_pgno`. And it is in the data file, unless
+    /// this transaction or an ancestor allocated it. The meta page alone
+    /// does not bound the number, because a damaged one can claim any
+    /// number of pages.
+    pub(crate) fn page_limit(&self) -> u64 {
+        let in_file = self.map.file_len() / self.page_size as u64;
+        self.next_pgno.min(in_file.saturating_add(self.allocations))
     }
 
     /// `me_maxpg` for this transaction's map: the number of pages it holds.
@@ -701,6 +734,10 @@ fn take_previous(
     Ok((meta.txnid, meta))
 }
 
+/// How many steps a walk makes between two looks at the size of the file
+/// ([`TxnCore::walk_too_long`]). A power of two.
+const WALK_CHECK: u64 = 1024;
+
 /// How many copies of a meta page that fail validation one
 /// [`RoTxn::take_snapshot`] makes before it gives up (see [`TornCopies`]).
 const MAX_TORN_COPIES: u32 = 16;
@@ -826,14 +863,14 @@ impl<'env> RoTxn<'env> {
                 // first commit, which may be written but not yet published,
                 // or may have failed. Writers build on `mti_txnid`
                 // (`KNOWN_C_BUGS.md` row 45).
-                let txnid = lock.publish_current_txnid(*index);
+                let txnid = lock.publish_current_txnid(*index, || env.current_txnid(lock));
                 let copy = copy_meta(env, (txnid & 1) as usize);
-                let Some(meta) = torn.check(copy, || lock.txnid() != txnid)? else {
+                let Some(meta) = torn.check(copy, || env.current_txnid(lock) != txnid)? else {
                     continue;
                 };
                 // If no commit happened while we copied the meta page, no
                 // writer can have been rewriting it (see module docs).
-                if lock.txnid() == txnid {
+                if env.current_txnid(lock) == txnid {
                     break (txnid, meta);
                 }
             },
@@ -880,7 +917,7 @@ impl<'env> RoTxn<'env> {
                 // pin, so its pages are kept too. The writer builds on the
                 // newest commit and publishes its own commit when it is
                 // done.
-                let Some(writer) = shared.try_lock_writer() else {
+                let Some(writer) = shared.try_lock_writer(NO_OWNER) else {
                     break (txnid, meta);
                 };
                 if !shared.adopt_txnid(&writer, env.pick_meta()?.txnid) {

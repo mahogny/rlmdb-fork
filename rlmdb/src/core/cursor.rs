@@ -550,7 +550,7 @@ impl<'t, const N: usize> Cursor<'t, N> {
         } else {
             0
         };
-        if steps >= txn.walk_limit() {
+        if txn.walk_too_long(steps) {
             return Err(corrupted());
         }
         self.sibling(txn, move_right)?;

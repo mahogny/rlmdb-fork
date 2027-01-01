@@ -352,10 +352,27 @@ impl LockRegion {
         let map = LockMap::map(&file, len)?;
         let locks = if exclusive {
             // Nobody else is using the table. Initialise it, whatever it
-            // held. The magic may be there from an earlier use, so the
-            // txnid is set first.
+            // held.
+            //
+            // Any step below can fail, or this process can be killed. What
+            // is in the file then must still pass for a lock file
+            // (`may_initialise`), or no later open could repair it. So a
+            // file without the magic gets it before anything else. Its
+            // format is still 0, which every other opener refuses.
+            //
+            // The magic can also be there from an earlier use, with a valid
+            // format. Another opener may attach to such a file as it is. So
+            // the txnid comes before the rest.
+            if map.load_u32(TXNINFO_MAGIC) != MDB_MAGIC {
+                map.store_u32(TXNINFO_FORMAT, 0);
+                map.store_u32(TXNINFO_MAGIC, MDB_MAGIC);
+            }
             map.store_u64(layout.txnid, newest_txnid());
             let locks = SharedLocks::create(&map, &file, mode, layout)?;
+            #[cfg(test)]
+            if tests::FAIL_SET_UP.with(std::cell::Cell::get) {
+                return Err(Error::errno(libc::EMFILE));
+            }
             map.store_u32(TXNINFO_MAGIC, MDB_MAGIC);
             map.store_u32(TXNINFO_FORMAT, layout.lock_format);
             map.store_u32(layout.num_readers, 0);
@@ -506,6 +523,9 @@ impl LockRegion {
     /// A pthread mutex can only be unlocked by the thread that locked it.
     /// That thread also has the mutex in its list of robust mutexes. The
     /// C library and the kernel follow that list, so the memory must stay.
+    /// If the thread has ended, its list is gone too. The mutex then reports
+    /// that its owner died, and is released like that.
+    ///
     /// On another thread the mapping and the descriptor are therefore
     /// leaked. The descriptor keeps the record locks of this process. This
     /// returns `true` then. The caller must see to it that this process
@@ -514,7 +534,8 @@ impl LockRegion {
         if !self.opened_here() || !self.writer_held.swap(false, Ordering::Relaxed) {
             return false;
         }
-        let unlocked = self.locks().wmutex.unlock().is_ok();
+        let wmutex = &self.locks().wmutex;
+        let unlocked = wmutex.unlock().is_ok() || wmutex.release_if_owner_died();
         if unlocked || self.layout.objects != LockObjects::PthreadMutexes {
             return false;
         }
@@ -676,14 +697,17 @@ impl LockRegion {
         self.slot_pid(i) == self.pid && self.slot_txnid(i) == !0
     }
 
-    /// Publishes the current `mti_txnid` in slot `i` and returns it. It
-    /// reads again until both agree, because a writer may commit between
-    /// our read and our store (ITS#7970).
-    pub(crate) fn publish_current_txnid(&self, i: usize) -> u64 {
+    /// Publishes the current txnid in slot `i` and returns it. It reads
+    /// again until both agree, because a writer may commit between our read
+    /// and our store (ITS#7970).
+    ///
+    /// `current` is `Environment::current_txnid`, which is `mti_txnid` in
+    /// almost every case.
+    pub(crate) fn publish_current_txnid(&self, i: usize, current: impl Fn() -> u64) -> u64 {
         loop {
-            let t = self.txnid();
+            let t = current();
             self.set_slot_txnid(i, t);
-            if self.txnid() == t {
+            if current() == t {
                 return t;
             }
         }
@@ -772,7 +796,7 @@ impl LockRegion {
 
     /// `mdb_reader_check0`. `rlocked` is set if the caller holds the reader
     /// mutex already.
-    fn reader_check0(&self, rlocked: bool) -> Result<usize> {
+    pub(crate) fn reader_check0(&self, rlocked: bool) -> Result<usize> {
         let mut rdrs = self.num_readers();
         let mut checked: Vec<i32> = Vec::new();
         let mut count = 0;
@@ -1041,6 +1065,35 @@ impl Drop for ReaderTableGuard<'_> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        /// Makes the set-up of a lock file fail after its locks were made.
+        pub(super) static FAIL_SET_UP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The first open of an environment fails halfway through the set-up of
+    /// the lock file. The next open must accept the file and start over.
+    #[test]
+    fn a_half_made_lock_file_is_repaired() {
+        use crate::core::Environment;
+        for format in [crate::Format::V09, crate::Format::V10] {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || Environment::builder().format(format).open(dir.path());
+            let env = open().unwrap();
+            let mut txn = env.begin_rw_txn().unwrap();
+            txn.put(crate::Dbi::MAIN, b"k", b"v", crate::WriteFlags::empty())
+                .unwrap();
+            txn.commit().unwrap();
+            drop(env);
+            std::fs::remove_file(dir.path().join("lock.mdb")).unwrap();
+            FAIL_SET_UP.with(|f| f.set(true));
+            let failed = open();
+            FAIL_SET_UP.with(|f| f.set(false));
+            assert!(failed.is_err());
+            let env = open().unwrap();
+            assert_eq!(env.info().unwrap().last_txnid, 1, "{format:?}");
+        }
+    }
+
     #[test]
     fn reader_list_text_matches_c() {
         assert_eq!(format_reader_list(&[]), "(no active readers)\n");
@@ -1105,7 +1158,7 @@ mod tests {
         assert_eq!((a, b), (0, 1));
         assert_eq!(region.raw_num_readers(), 2);
         assert!(region.slot_is_idle_and_ours(a));
-        assert_eq!(region.publish_current_txnid(a), 7);
+        assert_eq!(region.publish_current_txnid(a, || region.txnid()), 7);
         assert_eq!(region.find_oldest(10), 7);
         let list = region.reader_list();
         assert_eq!(list.len(), 2);
@@ -1151,7 +1204,7 @@ mod tests {
             region.downgrade(5).unwrap();
             let slot = region.acquire_slot().unwrap();
             assert_eq!(slot, 0, "numreaders was reset");
-            assert_eq!(region.publish_current_txnid(slot), 5);
+            assert_eq!(region.publish_current_txnid(slot, || region.txnid()), 5);
             let h = region.header().unwrap();
             assert_eq!(
                 (h.format, h.txnid, h.num_readers),

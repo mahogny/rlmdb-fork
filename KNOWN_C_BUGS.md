@@ -129,6 +129,8 @@ leave the rest to the section.
 | [96](#row-96) | `mdb_cursor_get` and others | A cursor on a dropped database works on the one that gets its slot. | Returns `MDB_BAD_DBI`. | None |
 | [97](#row-97) | `mdb_dbi_open` | After an abort the main DB keeps the order of flags that were undone. | Uses the order of the file. | See details |
 | [98](#row-98) | `mdb_cursor_put` | `MDB_MULTIPLE` leaves another cursor on a wrong page. | Keeps the cursor right. | None |
+| [99](#row-99) | `mdb_dbi_open` | `MDB_CREATE` can return a handle of a dropped database without creating it. | Creates it. | None |
+| [100](#row-100) | `mdb_cursor_put` | `MDB_CURRENT` with `MDB_NODUPDATA` on a duplicate crashes. | Replaces the item. | None |
 
 ## Details
 
@@ -622,6 +624,11 @@ fails with `MDB_BAD_DBI`.
 that it closed with `drop_db`. They get the same slot and the same
 comparators. The slot is kept for them until then ([row 89](#row-89)). After
 the abort of a top-level transaction, the handle stays closed, as in C.
+
+This also holds for a handle that the parent has not used yet. If a reader
+has opened the database in another slot meanwhile, that handle is closed.
+Two handles of one database would each have a record of it, and the changes
+made through one of them would be lost.
 
 **Interop impact.** None. Handles are per process.
 
@@ -2931,6 +2938,12 @@ same at its open.
 leaves it. So a peer that waited, C or Rust, reads and builds on the
 latest snapshot. C 1.0 leaves the txnid of the previous snapshot.
 
+**A killed process.** Nothing runs at the end of a process that is killed.
+So rlmdb keeps the newest txnid in the lock file all the time, and the
+handle remembers the older one for itself. The older txnid is in the lock
+file only while a write transaction of the handle runs. A peer that takes
+over after a kill in that time has the problem of C.
+
 **Tests.** `rlmdb/tests/prev_snapshot.rs` `others_wait_for_the_first_commit`,
 and the interop scenario `prev_snapshot`. Without the fix, the waiting C
 peer of that scenario fails on Linux.
@@ -3243,7 +3256,8 @@ A damaged meta page can claim more pages than the file has
   ancestor wrote it.
 
 Otherwise the delete, overwrite or drop fails with `MDB_CORRUPTED`
-(`RwTxn::overflow_run_pages`, `RwTxn::dropped_run_pages`).
+(`RwTxn::overflow_run_pages`, `RwTxn::dropped_run_pages`). A run or a page
+that names a meta page is refused in the same way.
 
 The check of the end of the file costs a compare with the size last seen
 (`DataMap::within_file`). On Windows this last check adds nothing. A 0.9
@@ -3843,6 +3857,53 @@ end of the page fails an assertion and ends the process.
 becomes a sub-DB. Later splits keep them right.
 
 **Interop impact.** None. This is cursor state.
+
+<a id="row-99"></a>
+### Row 99: `MDB_CREATE` returns the handle of a dropped database
+
+**Where in C.** `mdb.c`, `mdb_dbi_open` (0.9 line 9994, 1.0 line 12331). If
+the name has a handle, it returns that handle. It does not look whether the
+database exists for the transaction.
+
+**What C does.** A write transaction drops a database and commits. A reader
+with an older snapshot then opens the name, because the database still
+exists for it. When the reader commits, the handle belongs to the
+environment.
+
+The next write transaction opens the name with `MDB_CREATE`. It gets this
+handle and no error, but no database. The first put fails with
+`MDB_NOTFOUND`.
+
+**What rlmdb does.** An open looks the database up in the snapshot of the
+transaction, also if the name has a handle:
+
+* With `MDB_CREATE`, a missing database is created.
+* Without it, the open fails with `MDB_NOTFOUND`.
+* A reader can meet the handle of a database that a running write
+  transaction has just created. It gets `MDB_NOTFOUND` if its own snapshot
+  has no such database, and `MDB_BAD_DBI` if it has one.
+
+**Interop impact.** None. Handles are per process.
+
+**Tests.** `rlmdb/tests/handle_slots.rs`.
+
+<a id="row-100"></a>
+### Row 100: `MDB_CURRENT` with `MDB_NODUPDATA` writes to an old page
+
+**Where in C.** `mdb.c`, `_mdb_cursor_put` (0.9 line 6972, 1.0 line 8859).
+The cases for a duplicate in a sub-page compare `flags` with `MDB_CURRENT`
+for equality. With a second flag they do not match.
+
+**What C does.** The cursor is on a duplicate in a sub-page, and the put has
+both flags. C copies the page of the key for the transaction, as for every
+change. It does not move the sub-cursor to the copy. The sub-cursor still
+points into the old page, and C writes the item there. The map is read-only,
+so the process is killed by a signal.
+
+**What rlmdb does.** It ignores `MDB_NODUPDATA` here. The item of the cursor
+is replaced, as with `MDB_CURRENT` alone.
+
+**Interop impact.** None.
 
 ## LMDB 1.0
 

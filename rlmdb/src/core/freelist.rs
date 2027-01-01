@@ -230,7 +230,7 @@ impl<'env> RwTxn<'env> {
         init: PageInit<'_>,
     ) -> Result<(u64, PageSlot)> {
         // Counted first, whatever the outcome (see `TxnCore::walk_limit`).
-        self.core.allocations = self.core.allocations.saturating_add(1);
+        self.core.allocations = self.core.allocations.saturating_add(num as u64);
         // If there are any loose pages, just use them.
         if num == 1 {
             if let Some(pgno) = self.w.loose.pop() {
@@ -487,6 +487,7 @@ impl<'env> RwTxn<'env> {
     /// returns it. The run is `MDB_CORRUPTED` unless all of this holds:
     ///
     /// * It is not empty.
+    /// * It does not start on a meta page.
     /// * It ends within the transaction's pages.
     /// * It ends within the data file, or this transaction or an ancestor
     ///   wrote it ([`TxnCore::run_written_or_in_file`]).
@@ -496,6 +497,7 @@ impl<'env> RwTxn<'env> {
     /// the second check.
     fn check_run(&self, pgno: u64, pages: u64) -> Result<usize> {
         if pages == 0
+            || pgno < NUM_METAS as u64
             || pgno
                 .checked_add(pages)
                 .is_none_or(|end| end > self.core.next_pgno)

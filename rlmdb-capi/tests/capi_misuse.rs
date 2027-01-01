@@ -169,6 +169,7 @@ const CASES: &[Case] = cases! {
     set_mapsize_with_write_txn: prints("mdb_env_set_mapsize: EINVAL; value still read: 1"), c: C::Same;
     set_mapsize_with_read_txn: prints("mdb_env_set_mapsize: 0; value still read: 1"), c: C::None;
     // Database handles.
+    cursor_renewed_on_other_db: prints("same number: 1; mdb_cursor_renew: 0; mdb_cursor_get(MDB_SET): 0; mdb_cursor_count: 0; count: 2"), c: C::None;
     dbi_closed_then_new_txn: prints("mdb_get(closed handle): EINVAL"), c: C::Same;
     dbi_closed_under_txn: prints("mdb_get before the close: 0 named1-val; mdb_get after the close: MDB_BAD_DBI"), c: C::Prints("mdb_get before the close: 0 named1-val; mdb_get after the close: 0 named1-val");
     dbi_number_reused: prints("old txn: mdb_get before the close: 0 named1-val; named2 has the old number: 1; old txn: mdb_get(old number): MDB_BAD_DBI; new txn: mdb_get(old number): 0 named2-val"), c: C::Prints("old txn: mdb_get before the close: 0 named1-val; named2 has the old number: 1; old txn: mdb_get(old number): 0 named1-val; new txn: mdb_get(old number): 0 named2-val");

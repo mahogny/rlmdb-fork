@@ -166,6 +166,7 @@ use crate::consts::NUM_METAS;
 use crate::core::copy::{read_exact_at, AlignedBuf};
 use crate::core::env::{Environment, WriterState};
 use crate::core::reader::{LocalReadersGuard, LockRegion};
+use crate::core::registry::{LocalWriter, NO_OWNER};
 use crate::core::txn::Transaction;
 use crate::error::{Error, MdbError, Result};
 use crate::format::layout::{Format, Layout, META_TXNID, V10};
@@ -587,7 +588,7 @@ struct Exclusive<'e> {
 /// file. It is released on drop.
 enum SharedWriter<'e> {
     Lock(&'e LockRegion),
-    Local(#[allow(dead_code)] MutexGuard<'e, ()>),
+    Local(#[allow(dead_code)] LocalWriter<'e>),
 }
 
 impl Drop for SharedWriter<'_> {
@@ -613,7 +614,9 @@ impl<'e> Exclusive<'e> {
             }
             // Held by a write transaction of another handle, maybe on this
             // thread.
-            (None, Some(local)) => SharedWriter::Local(local.try_lock_writer().ok_or_else(busy)?),
+            (None, Some(local)) => {
+                SharedWriter::Local(local.try_lock_writer(NO_OWNER).ok_or_else(busy)?)
+            }
             (None, None) => return Err(busy()),
         };
         // From here on no transaction of this handle begins or reads a
@@ -622,7 +625,12 @@ impl<'e> Exclusive<'e> {
         let map = env.lock_map();
         let local_readers = match (env.lock_region(), env.local_shared()) {
             (Some(lock), _) => {
-                let (own, others) = lock.pinning_readers();
+                let (own, mut others) = lock.pinning_readers();
+                if others > 0 {
+                    // Some may be left from processes that died.
+                    lock.reader_check0(false)?;
+                    others = lock.pinning_readers().1;
+                }
                 if own + others > 0 {
                     return Err(busy());
                 }
@@ -765,16 +773,21 @@ fn load(
             metas.pages[pgno as usize] = Some(buf[..ps].to_vec());
             continue;
         }
-        // Held for the whole run, which was checked against the map size.
-        let _length = env.lock_length_to(end)?;
-        write_page_bytes(file, map, &buf[..ps], pos)?;
+        // The length of the file is locked for one write at a time. The
+        // input can be a pipe whose sender is slow, and other handles must
+        // not wait for that.
+        let write = |bytes: &[u8], at: u64| {
+            let _length = env.lock_length_to(at + bytes.len() as u64)?;
+            write_page_bytes(file, map, bytes, at)
+        };
+        write(&buf[..ps], pos)?;
         loaded.pages = true;
         metas.data_since = true;
         let mut at = pos + ps as u64;
         while at < end {
             let n = (end - at).min(buf.len() as u64) as usize;
             read_exact(input, &mut buf[..n])?;
-            write_page_bytes(file, map, &buf[..n], at)?;
+            write(&buf[..n], at)?;
             at += n as u64;
         }
     }

@@ -398,17 +398,16 @@ fn rollback_of_the_last_commit() {
         let mut txn = env.begin_rw_txn().unwrap();
         assert_eq!(txn.id(), 3);
         txn.put(Dbi::MAIN, b"d", b"4", WriteFlags::empty()).unwrap();
-        // As in C, opening the name returns the open handle, whose
-        // database is gone. The result is MDB_BAD_DBI, from the stale
-        // record in mdb_page_search.
+        // The name is still open, but its database is gone. It is created
+        // again. C returns the open handle without looking, and every use
+        // of it fails with MDB_BAD_DBI (KNOWN_C_BUGS.md row 99).
         assert_eq!(
             txn.create_db(Some("named"), DatabaseFlags::CREATE).unwrap(),
             db
         );
-        assert!(matches!(
-            txn.put(db, b"x", b"z", WriteFlags::empty()),
-            Err(Error::Mdb(MdbError::BadDbi))
-        ));
+        assert_eq!(txn.stat(db).unwrap().entries, 0);
+        txn.put(db, b"x", b"z", WriteFlags::empty()).unwrap();
+        txn.drop_db(db).unwrap();
         txn.commit().unwrap();
         // Closed, the name can be created again.
         env.close_db(db);

@@ -14,7 +14,7 @@ use rlmdb::format::layout::{V09, V10};
 use rlmdb::format::node::{F_DUPDATA, F_SUBDATA};
 use rlmdb::format::page::{NodeData, P_BRANCH, P_DIRTY, P_LEAF, P_SUBP};
 use rlmdb::format::{overflow_pages_for, Db, Layout, Meta, PageMut};
-use rlmdb::{Dbi, Error, MdbError, Transaction, WriteFlags};
+use rlmdb::{Dbi, Environment, Error, MdbError, Transaction, WriteFlags};
 
 const PS: usize = 4096;
 
@@ -1217,5 +1217,101 @@ fn drops_of_shared_children_stop() {
             after[2 * PS..file.len()] == file[2 * PS..],
             "{what}: pages changed"
         );
+    }
+}
+
+/// The pages of `file` with meta pages that claim 2^22 pages.
+fn claims_more(layout: &Layout, mut file: Vec<u8>) -> Vec<u8> {
+    for i in 0..2 {
+        let at = i * PS + layout.meta_offset() + rlmdb::format::layout::META_LAST_PGNO;
+        file[at..at + 8].copy_from_slice(&(1u64 << 22).to_ne_bytes());
+    }
+    file
+}
+
+/// A damaged tree with shared children, and a meta page that claims far more
+/// pages than the file has. The page count of the meta page bounds nothing
+/// then. Walks, drops and copies stop at the size of the file
+/// (`KNOWN_C_BUGS.md` rows 44 and 50).
+#[test]
+fn a_false_page_count_does_not_lift_the_limits() {
+    for layout in [&V09, &V10] {
+        let what = format!("{:?}", layout.format);
+        let leaf: &[(&[u8], &[u8])] = &[(b"a", b"1"), (b"m", b"2"), (b"z", b"3")];
+        let pages = shared_tree(layout, 2, SHARED_LEVELS, 4, leaf, |i| vec![b'a' + i as u8]);
+        let file = file_with(layout, PS, &pages, shared_db(2, SHARED_LEVELS, 3));
+        let dir = common::disk_tempdir();
+        std::fs::write(dir.path().join("data.mdb"), claims_more(layout, file)).unwrap();
+        let path = dir.path().to_path_buf();
+        bounded(&what.clone(), move || {
+            let env = Environment::builder()
+                .flags(rlmdb::EnvironmentFlags::NO_LOCK)
+                .open(&path)
+                .unwrap();
+            let txn = env.begin_ro_txn().unwrap();
+            let mut c = txn.cursor(Dbi::MAIN).unwrap();
+            let mut items = 0u64;
+            let r = loop {
+                match c.next() {
+                    Ok(Some(_)) => items += 1,
+                    r => break r,
+                }
+            };
+            expect_corrupted(&format!("{what}: walk"), r);
+            assert!(items < 10_000, "{what}: {items} items");
+            drop(txn);
+            let target = path.join("copy");
+            std::fs::create_dir(&target).unwrap();
+            expect_corrupted(&format!("{what}: copy"), env.copy_to_path(&target, true));
+            let mut txn = env.begin_rw_txn().unwrap();
+            expect_corrupted(&format!("{what}: clear"), txn.clear_db(Dbi::MAIN));
+        });
+    }
+}
+
+/// A 1.0 file whose overflow reference names a meta page. Dropping the
+/// database put that page on the free list, and no later commit worked
+/// (`KNOWN_C_BUGS.md` row 78).
+#[test]
+fn a_drop_does_not_free_a_meta_page() {
+    let none = WriteFlags::empty();
+    let dir = common::tempdir();
+    let open = || {
+        let mut b = Environment::builder();
+        b.format(rlmdb::Format::V10).page_size(PS).max_dbs(2);
+        b.flags(rlmdb::EnvironmentFlags::NO_LOCK).open(dir.path())
+    };
+    let env = open().unwrap();
+    let mut txn = env.begin_rw_txn().unwrap();
+    let value = vec![0x5a; PS * 6 / 10];
+    let flags = rlmdb::DatabaseFlags::CREATE;
+    let a = txn.create_db(Some("a"), flags).unwrap();
+    txn.put(a, b"k", &value, none).unwrap();
+    txn.commit().unwrap();
+    drop(env);
+    let path = dir.path().join("data.mdb");
+    let sound = std::fs::read(&path).unwrap();
+    // The leaf of the database has one node. It is at the end of the page:
+    // header, key, then the page number and the page count of the reference.
+    let in_page = |page: &[u8]| page.windows(2).rposition(|w| w == b"k\0");
+    let (root, at) = (2..sound.len() / PS)
+        .find_map(|p| {
+            let page = &sound[p * PS..(p + 1) * PS];
+            let leaf = rlmdb::format::PageRef::with_layout(page, &V10)?.is_leaf();
+            Some((p, in_page(page).filter(|_| leaf)? + 2))
+        })
+        .unwrap();
+    for meta in [0u64, 1] {
+        let mut file = sound.clone();
+        let page = &mut file[root * PS..(root + 1) * PS];
+        page[at..at + 8].copy_from_slice(&meta.to_ne_bytes());
+        std::fs::write(&path, &file).unwrap();
+        let env = open().unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        let a = txn.open_db(Some("a")).unwrap();
+        expect_corrupted("drop_db", txn.drop_db(a));
+        assert!(txn.commit().is_err());
+        drop(env);
+        assert!(std::fs::read(&path).unwrap()[..file.len()] == file[..]);
     }
 }

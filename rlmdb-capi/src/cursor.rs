@@ -188,8 +188,9 @@ pub unsafe extern "C" fn mdb_cursor_renew(txn: *mut MDB_txn, cursor: *mut MDB_cu
         // SAFETY: rebind registers the cursor with `t`, which drops it
         // before resetting or ending the read transaction.
         let inner = unsafe { rt.cursor(Dbi::from_raw(dbi)) }.map_err(|e| e.to_err_code())?;
+        let flags = cursor_db_flags(rt.txn(), dbi);
         // SAFETY: both handles are live (lmdb.h).
-        unsafe { MDB_cursor::rebind(handle, txn, inner) };
+        unsafe { MDB_cursor::rebind(handle, txn, flags, inner) };
         Ok(())
     });
     result.err().unwrap_or(SUCCESS)

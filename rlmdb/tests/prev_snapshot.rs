@@ -777,3 +777,32 @@ fn rollback_with_the_flag_ends_it() {
         assert_eq!(contents(&env), ("a=1 b=2".into(), 2));
     }
 }
+
+/// A process with `PREV_SNAPSHOT` is killed while another one waits to open
+/// the environment. The other one gets the latest snapshot (row 70).
+///
+/// A write transaction that has not committed does not change that, once it
+/// has ended.
+#[test]
+#[cfg(not(target_os = "freebsd"))]
+fn a_killed_process_leaves_the_latest_snapshot() {
+    let ro = EnvironmentFlags::READ_ONLY | EnvironmentFlags::PREV_SNAPSHOT;
+    for format in FORMATS {
+        for flags in [EnvironmentFlags::PREV_SNAPSHOT, ro] {
+            let dir = tempfile::tempdir().unwrap();
+            two_commits(dir.path(), format);
+            let mut holder = Peer::start(dir.path(), format);
+            assert_eq!(holder.open(flags), "ok");
+            assert_eq!(holder.ask("get"), "a=1 @1");
+            let mut peer = Peer::start(dir.path(), format);
+            peer.send(&format!("open {}", EnvironmentFlags::empty().bits()));
+            assert!(peer.waits());
+            drop(holder);
+            assert_eq!(peer.wait(), "ok");
+            assert_eq!(peer.ask("get"), "a=1 b=2 @2");
+            assert_eq!(peer.ask("put c 3"), "ok");
+            assert_eq!(peer.ask("get"), "a=1 b=2 c=3 @3");
+            assert_eq!(peer.ask("close"), "ok");
+        }
+    }
+}

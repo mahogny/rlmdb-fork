@@ -1206,7 +1206,10 @@ pub struct MDB_cursor {
     /// The persistent flags of the database when the cursor was opened.
     /// They are kept because C checks `MDB_DUPSORT` and `MDB_DUPFIXED`
     /// before the transaction state in a few places.
-    db_flags: c_uint,
+    ///
+    /// `mdb_cursor_renew` sets them again. The handle number may name another
+    /// database by then.
+    db_flags: Cell<c_uint>,
     /// The Rust cursor. It is `None` once the transaction was reset or
     /// ended, and after `mdb_txn_prepare` of a write transaction
     /// (`MDB_txn::release_cursors`).
@@ -1225,7 +1228,7 @@ impl MDB_cursor {
         MDB_cursor {
             txn: Cell::new(txn),
             dbi,
-            db_flags,
+            db_flags: Cell::new(db_flags),
             inner: RefCell::new(Some(inner)),
         }
     }
@@ -1271,7 +1274,7 @@ impl MDB_cursor {
 
     /// The database flags captured at open.
     pub(crate) fn db_flags(&self) -> c_uint {
-        self.db_flags
+        self.db_flags.get()
     }
 
     /// Returns the cursor's handle in its write transaction, if this is a
@@ -1318,6 +1321,7 @@ impl MDB_cursor {
     pub(crate) unsafe fn rebind(
         this: NonNull<MDB_cursor>,
         txn: *mut MDB_txn,
+        db_flags: c_uint,
         inner: ErasedRoCursor,
     ) {
         // SAFETY: per this function's contract.
@@ -1329,6 +1333,7 @@ impl MDB_cursor {
         // one is stored.
         c.inner.borrow_mut().take();
         c.txn.set(txn);
+        c.db_flags.set(db_flags);
         *c.inner.borrow_mut() = Some(CursorInner::Read(inner));
         // SAFETY: per this function's contract.
         unsafe { &*txn }.register_cursor(this);

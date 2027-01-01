@@ -1446,3 +1446,80 @@ fn copy_to_an_empty_path() {
     assert_eq!(err.to_err_code(), 2);
     assert!(!std::path::Path::new("data.mdb").exists());
 }
+
+/// Without a lock file, a leaked write transaction does not keep the lock
+/// that the handles of the file share. The next writer waited for ever.
+#[test]
+fn a_leaked_write_transaction_gives_up_the_lock_of_the_file() {
+    let dir = common::tempdir();
+    let open = || {
+        let mut b = Environment::builder();
+        b.flags(EnvironmentFlags::NO_LOCK).open(dir.path()).unwrap()
+    };
+    let (first, second) = (open(), open());
+    std::mem::forget(first.begin_rw_txn().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut txn = second.begin_rw_txn().unwrap();
+        txn.put(Dbi::MAIN, b"k", b"v", WriteFlags::empty()).unwrap();
+        tx.send(txn.commit()).unwrap();
+    });
+    let wait = |s| rx.recv_timeout(std::time::Duration::from_secs(s));
+    assert!(wait(1).is_err(), "the leaked transaction had no lock");
+    drop(first);
+    wait(60).expect("the writer still waits").unwrap();
+}
+
+/// A cursor moves from a key with many duplicates to a key with one. Its
+/// sub-cursor then still has the pages of the old duplicates, which are
+/// deleted and used for other data. Using the cursor must not look at them.
+#[test]
+fn the_old_pages_of_a_sub_cursor_are_not_read() {
+    let none = WriteFlags::empty();
+    for big in [2, 3, 6] {
+        let dir = common::tempdir();
+        let mut b = Environment::builder();
+        b.format(rlmdb::Format::V10).page_size(1024).max_dbs(4);
+        b.flags(EnvironmentFlags::NO_LOCK | EnvironmentFlags::NO_SYNC);
+        let env = b.open(dir.path()).unwrap();
+        let (ps, dups) = (1024, DatabaseFlags::CREATE | DatabaseFlags::DUP_SORT);
+        for i in 0..4u8 {
+            let mut t = env.begin_rw_txn().unwrap();
+            let v = t.create_db(Some("v"), DatabaseFlags::CREATE).unwrap();
+            t.create_db(Some("d"), dups).unwrap();
+            if i % 2 == 0 {
+                t.put(v, b"x", &vec![0xee; 30 * ps], none).unwrap();
+            } else {
+                t.del(v, b"x", None).unwrap();
+            }
+            t.commit().unwrap();
+        }
+        for (n, stop) in [(8, 0), (8, 1), (14, 3), (26, 0)] {
+            let mut t = env.begin_rw_txn().unwrap();
+            let v = t.open_db(Some("v")).unwrap();
+            let d = t.open_db(Some("d")).unwrap();
+            let dup = |i: usize| format!("{i:0170}").into_bytes();
+            for i in 0..n {
+                t.put(d, b"a", &dup(i), none).unwrap();
+            }
+            t.put(d, b"b", b"single", none).unwrap();
+            let c = t.open_cursor(d).unwrap();
+            t.cursor_get(c, None, None, CursorOp::First).unwrap();
+            t.cursor_get(c, Some(b"b"), None, CursorOp::SetRange)
+                .unwrap();
+            for i in stop..n {
+                t.del(d, b"a", Some(&dup(i))).unwrap();
+            }
+            for i in 0..4u8 {
+                t.put(v, &[i], &vec![i; ps - 200], none).unwrap();
+                t.put(v, &[i], &vec![i; big * ps], none).unwrap();
+                let got = t.cursor_get(c, None, None, CursorOp::GetCurrent).unwrap();
+                assert_eq!(
+                    got,
+                    Some((&b"b"[..], &b"single"[..])),
+                    "{big} {n} {stop} {i}"
+                );
+            }
+        }
+    }
+}

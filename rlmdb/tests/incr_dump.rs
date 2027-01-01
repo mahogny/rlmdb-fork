@@ -1286,3 +1286,57 @@ fn a_load_back_to_an_older_snapshot_keeps_its_readers_pages() {
         assert!(unchanged(seen), "changed by the write of {byte}");
     }
 }
+
+const READER_VAR: &str = "RLMDB_INCR_DEAD_READER";
+
+/// Not a test. [`a_dead_reader_does_not_block_the_load`] runs this binary
+/// again with this name.
+#[test]
+#[ignore = "started by another test"]
+fn reader_process() {
+    let Some(path) = std::env::var_os(READER_VAR) else {
+        return;
+    };
+    let env = reopen(Path::new(&path));
+    let _txn = env.begin_ro_txn().unwrap();
+    println!("READING");
+    loop {
+        std::thread::park();
+    }
+}
+
+/// A process that was killed in a read transaction leaves its reader slot
+/// behind. It must not keep a load from starting.
+#[test]
+fn a_dead_reader_does_not_block_the_load() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let dir = tmp();
+    let src_path = dir.path().join("src");
+    std::fs::create_dir(&src_path).unwrap();
+    let src = v10(4096).open(&src_path).unwrap();
+    let dbs = create_dbs(&src);
+    work(&src, &dbs, &mut Rng(31), 5);
+    let base = copy(&src, dir.path(), "base");
+    let t0 = last_txnid(&src);
+    work(&src, &dbs, &mut Rng(32), 5);
+    let d = dump(&src, t0);
+
+    let env = reopen(&base);
+    let args = ["reader_process", "--exact", "--ignored", "--nocapture"];
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(args)
+        .env(READER_VAR, &base)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = BufReader::new(child.stdout.take().unwrap());
+    let reading = out.lines().any(|l| l.unwrap().contains("READING"));
+    let busy = load_shared(&env, &d);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(reading);
+    assert_eq!(code(&busy.unwrap_err()), libc::EBUSY);
+    load_shared(&env, &d).unwrap();
+    assert!(same_pages(&data(&base), &data(&src_path)));
+}

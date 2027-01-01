@@ -127,7 +127,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 
 use crate::cmp::CmpFn;
@@ -135,7 +137,7 @@ use crate::consts::*;
 use crate::core::dbi::{Dbi, DbiRegistry};
 use crate::core::freelist::next_txnid_key;
 use crate::core::reader::{LockRegion, ReaderInfo, ReaderTable};
-use crate::core::registry::{LocalShared, Registration};
+use crate::core::registry::{LocalShared, Registration, NO_OWNER};
 use crate::core::txn::{RoTxn, Transaction};
 use crate::core::txn_rw::{RwTxn, SpareTxn};
 use crate::core::{Info, Stat};
@@ -469,6 +471,13 @@ pub struct Environment {
     /// (`RoTxn::take_snapshot`). The `mti_txnid` of the lock file is never
     /// touched.
     prev_shared: bool,
+    /// The txnid of the older snapshot, while this handle has the
+    /// environment for itself with `PREV_SNAPSHOT` and a lock file.
+    /// [`NO_TXNID`] otherwise. See [`Environment::current_txnid`].
+    prev_txnid: AtomicU64,
+    /// Names this handle among those that share a file without a lock file
+    /// (`LocalShared::lock_writer`). No other handle has the same number.
+    id: u64,
     node_max: usize,
     /// `me_maxkey` / `ENV_MAXKEY`: checked on every put.
     max_key: usize,
@@ -516,14 +525,22 @@ pub(crate) enum Pick {
     Previous,
 }
 
+/// The value of `Environment::prev_txnid` that stands for none. It is the
+/// txnid of an idle reader slot, `(txnid_t)-1`.
+const NO_TXNID: u64 = !0;
+
+/// The next `Environment::id`. 0 is [`NO_OWNER`].
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 impl Drop for Environment {
     /// Publishes the txnid of the newest meta page, if this handle still
     /// has `PREV_SNAPSHOT` and the exclusive lock. That is a read-only
     /// handle, or a writer that did not commit. The fields are dropped
     /// afterwards, in their order.
     ///
-    /// Such a handle published the txnid of the previous snapshot in
-    /// `mti_txnid` at the open. A process that waited for the lock
+    /// It is published already, unless a write transaction was leaked with
+    /// `mem::forget`. That one left the txnid of the previous snapshot in
+    /// `mti_txnid` (`RwTxn::begin`). A process that waited for the lock
     /// meanwhile gets a shared lock once it is released, and attaches to
     /// the table as it is. So the txnid of the newest meta page is
     /// published first, as the open of an exclusive opener would.
@@ -537,10 +554,15 @@ impl Drop for Environment {
     /// the child must leave `mti_txnid` alone.
     ///
     /// The writer mutex of a leaked write transaction is given up in every
-    /// case (`LockRegion::abandon_writer`).
+    /// case (`LockRegion::abandon_writer`). Without a lock file, that is the
+    /// writer lock that the handles of the file share
+    /// (`LocalShared::abandon_writer`).
     fn drop(&mut self) {
         if self.lock_region().is_some_and(LockRegion::abandon_writer) {
             self.registration.leak();
+        }
+        if let Some(local) = self.local_shared() {
+            local.abandon_writer(self.id);
         }
         if !self.has_prev_snapshot() {
             return;
@@ -715,7 +737,7 @@ impl Environment {
         // always finds a complete header, so it never waits here.
         let setup = match local.as_deref() {
             Some(local) if !matches!(header, Ok(Some(_))) => {
-                let guard = local.lock_writer();
+                let guard = local.lock_writer(NO_OWNER);
                 header = read_header(&data_file, layout, pick);
                 Some(guard)
             }
@@ -838,6 +860,8 @@ impl Environment {
             max_readers,
             layout,
             prev_shared,
+            prev_txnid: AtomicU64::new(NO_TXNID),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             node_max: layout.node_max(page_size),
             max_key: layout.max_key_size(page_size),
             features,
@@ -847,11 +871,11 @@ impl Environment {
 
         if let Some(lock) = env.lock_region() {
             if prev && lock.is_exclusive() {
-                // The previous snapshot is the current one for everyone
-                // until the first commit. Everyone is us, because we keep
-                // the exclusive lock until then. A read-only environment
-                // keeps it until it is closed.
-                lock.set_txnid(meta.txnid);
+                // The previous snapshot is the current one for our
+                // transactions until the first commit. Nobody else has any,
+                // because we keep the exclusive lock until then. A
+                // read-only environment keeps it until it is closed.
+                env.prev_txnid.store(meta.txnid, Ordering::SeqCst);
             } else if lock.is_exclusive() {
                 lock.downgrade(env.pick_meta()?.txnid)?;
             }
@@ -914,19 +938,48 @@ impl Environment {
     /// file. The repair of a writer lock whose owner died publishes it
     /// (`mdb_mutex_failed` with `mdb_env_pick_meta`).
     ///
-    /// It is the newer one. While this handle holds the environment for
-    /// itself with `PREV_SNAPSHOT`, it is the older one, which the handle
-    /// published at the open.
-    ///
-    /// A read-only handle with `PREV_SNAPSHOT` that shares the environment
-    /// publishes the newer one. C publishes the older one there
-    /// (`KNOWN_C_BUGS.md` row 68).
+    /// It is the newer one, also with `PREV_SNAPSHOT`. C publishes the older
+    /// one then (`KNOWN_C_BUGS.md` rows 68 and 70).
     pub(crate) fn published_meta(&self) -> Result<Meta> {
-        if self.prev_shared {
-            self.newest_meta()
-        } else {
-            self.pick_meta()
+        self.newest_meta()
+    }
+
+    /// The txnid that new transactions of this handle start from. `lock` is
+    /// its lock file.
+    ///
+    /// It is `mti_txnid`. The exception is a handle that has the environment
+    /// for itself with `PREV_SNAPSHOT`. It starts from the older snapshot,
+    /// but `mti_txnid` names the newest one. This process can be killed at
+    /// any time, and a process that waits for the lock file then starts from
+    /// `mti_txnid`. C stores the older txnid there, and the waiting process
+    /// overwrites the newest commit (`KNOWN_C_BUGS.md` row 70).
+    ///
+    /// While a write transaction of such a handle runs, `mti_txnid` is the
+    /// older one (`RwTxn::begin`). The transaction may overwrite pages of the
+    /// newest snapshot, which it is about to replace.
+    pub(crate) fn current_txnid(&self, lock: &LockRegion) -> u64 {
+        match self.prev_txnid.load(Ordering::SeqCst) {
+            NO_TXNID => lock.txnid(),
+            previous => previous,
         }
+    }
+
+    /// Returns the txnid of the older snapshot if this handle has the
+    /// environment for itself with `PREV_SNAPSHOT` and a lock file.
+    pub(crate) fn exclusive_prev_txnid(&self) -> Option<u64> {
+        Some(self.prev_txnid.load(Ordering::SeqCst)).filter(|&t| t != NO_TXNID)
+    }
+
+    /// Sets what [`Environment::exclusive_prev_txnid`] returns. `mti_txnid`
+    /// must hold the txnid to start from before this is set to `None`.
+    pub(crate) fn set_exclusive_prev_txnid(&self, txnid: Option<u64>) {
+        self.prev_txnid
+            .store(txnid.unwrap_or(NO_TXNID), Ordering::SeqCst);
+    }
+
+    /// The number of this handle, see the field.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     /// The meta page `pick` picks of the two.
@@ -990,6 +1043,7 @@ impl Environment {
             ReaderTable::Local(local) => self.registration.share(local),
         }
         self.flags.fetch_and(!MDB_PREVSNAPSHOT, Ordering::SeqCst);
+        self.set_exclusive_prev_txnid(None);
         Ok(())
     }
 

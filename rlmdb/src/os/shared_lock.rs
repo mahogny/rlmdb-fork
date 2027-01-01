@@ -272,6 +272,15 @@ mod imp {
             check(unsafe { libc::pthread_mutex_unlock(self.mutex) })
         }
 
+        /// Releases the mutex if the thread that held it has ended. Returns
+        /// whether it is free now. It never blocks.
+        pub fn release_if_owner_died(&self) -> bool {
+            // SAFETY: as in `lock`.
+            let rc = unsafe { libc::pthread_mutex_trylock(self.mutex) };
+            let held = rc == 0 || (rc == libc::EOWNERDEAD && self.mark_consistent().is_ok());
+            held && self.unlock().is_ok()
+        }
+
         /// `pthread_mutex_consistent`, after repairing the state a dead
         /// owner left behind.
         #[cfg(not(target_os = "android"))]
@@ -402,6 +411,12 @@ mod imp {
                 #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
                 Lock::SysV(s) => s.unlock(),
             }
+        }
+
+        /// Semaphores have no owner. Any thread can unlock them, so there is
+        /// nothing that this could do.
+        pub fn release_if_owner_died(&self) -> bool {
+            false
         }
 
         /// Nothing to do. Named semaphores are not robust. The flag of a

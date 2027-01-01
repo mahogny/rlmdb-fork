@@ -768,6 +768,12 @@ impl DataMap {
             || usize::try_from(end).is_ok_and(|end| self.refresh_size(end))
     }
 
+    /// The size of the data file in bytes, as it is now.
+    pub fn file_len(&self) -> u64 {
+        self.refresh_size(usize::MAX);
+        self.known_file_size.load(Ordering::Relaxed)
+    }
+
     #[cold]
     fn refresh_size(&self, needed: usize) -> bool {
         match file_size(&self.file) {

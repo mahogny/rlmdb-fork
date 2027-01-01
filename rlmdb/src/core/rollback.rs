@@ -254,10 +254,15 @@ impl Environment {
         // steps" in the module documentation. A failure puts back what
         // was published. That is `txnid`. With PREV_SNAPSHOT it is the
         // previous txnid already.
+        //
+        // With PREV_SNAPSHOT this handle reads the previous snapshot
+        // already. That is put back too.
         let published = self.published_txnid();
+        let prev = self.exclusive_prev_txnid();
         self.publish_txnid(previous.txnid);
         if self.readers().pins(txnid) {
-            self.publish_txnid(published);
+            self.set_exclusive_prev_txnid(prev);
+            self.publish_raw(published);
             return Err(MdbError::CantRollback.into());
         }
         let free = current.dbs[0];
@@ -281,7 +286,8 @@ impl Environment {
             txnid: txnid & 1,
         };
         if let Err(e) = write_meta_page(self, newest, &rolled_back, Some(&current), false) {
-            self.publish_txnid(published);
+            self.set_exclusive_prev_txnid(prev);
+            self.publish_raw(published);
             return Err(e);
         }
         // With PREV_SNAPSHOT the environment stepped back from `txnid`
@@ -305,7 +311,15 @@ impl Environment {
     /// It is `mti_txnid`. Without a lock file it is the state that the
     /// handles of the file in this process share. The caller holds the
     /// writer lock.
+    ///
+    /// With `PREV_SNAPSHOT`, new transactions of this handle follow it from
+    /// here on ([`Environment::current_txnid`]).
     pub(crate) fn publish_txnid(&self, txnid: u64) {
+        self.publish_raw(txnid);
+        self.set_exclusive_prev_txnid(None);
+    }
+
+    fn publish_raw(&self, txnid: u64) {
         match self.readers() {
             ReaderTable::Shared(lock) => lock.set_txnid(txnid),
             ReaderTable::Local(local) => local.set_txnid(txnid),

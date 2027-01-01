@@ -57,13 +57,14 @@ use crate::consts::*;
 use crate::core::cursor::C_SUB;
 use crate::core::cursor_put::{PutData, MDB_NOSPILL};
 use crate::core::dbi::{
-    db_name_key, name_id, Dbi, DbiRegistry, DbiSlot, NamedDb, SlotChoice, TxnDb, DB_DIRTY, DB_NEW,
-    DB_STALE, DB_USRVALID, DB_VALID,
+    db_name_key, name_id, Adopted, Dbi, DbiRegistry, DbiSlot, NamedDb, SlotChoice, TxnDb, DB_DIRTY,
+    DB_NEW, DB_STALE, DB_USRVALID, DB_VALID,
 };
 use crate::core::dirty::{DirtyPages, PagePool, PageSlot};
 use crate::core::env::{Environment, WriterState};
 use crate::core::nested::{End, Nested};
 use crate::core::reader::LockRegion;
+use crate::core::registry::LocalWriter;
 use crate::core::ro_cursor::{CursorOp, Entry, RoCursor};
 use crate::core::txn::{Transaction, TxnCore};
 use crate::core::wcursor::{read_cursors, step_in_place, write_back, Arena, CRef};
@@ -257,8 +258,9 @@ pub(crate) struct WriterLock<'env> {
     state: MutexGuard<'env, WriterState>,
     /// With `NO_LOCK`, the in-process writer lock of the file
     /// (`registry::LocalShared`). It is only held.
-    _file: Option<MutexGuard<'env, ()>>,
+    _file: Option<LocalWriter<'env>>,
     shared: Option<&'env LockRegion>,
+    env: &'env Environment,
 }
 
 impl<'env> WriterLock<'env> {
@@ -272,7 +274,7 @@ impl<'env> WriterLock<'env> {
     /// 2. The writer state of the handle.
     /// 3. The shared writer mutex (`LOCK_MUTEX(env->me_wmutex)`).
     pub(crate) fn acquire(env: &'env Environment) -> Result<WriterLock<'env>> {
-        let file = env.local_shared().map(|l| l.lock_writer());
+        let file = env.local_shared().map(|l| l.lock_writer(env.id()));
         let state = env.lock_writer_state();
         let shared = env.lock_region();
         if let Some(lock) = shared {
@@ -282,6 +284,7 @@ impl<'env> WriterLock<'env> {
             state,
             _file: file,
             shared,
+            env,
         })
     }
 }
@@ -289,6 +292,13 @@ impl<'env> WriterLock<'env> {
 impl Drop for WriterLock<'_> {
     fn drop(&mut self) {
         if let Some(lock) = self.shared {
+            // The transaction did not commit, or the handle would not have
+            // the older snapshot any more. See `RwTxn::begin`.
+            if self.env.exclusive_prev_txnid().is_some() {
+                if let Ok(newest) = self.env.newest_meta() {
+                    lock.set_txnid(newest.txnid);
+                }
+            }
             lock.unlock_writer();
         }
     }
@@ -382,7 +392,14 @@ impl<'env> RwTxn<'env> {
         let mut lock = WriterLock::acquire(env)?;
         let (last, meta) = match env.lock_region() {
             Some(l) => {
-                let t = l.txnid();
+                let t = env.current_txnid(l);
+                if env.exclusive_prev_txnid().is_some() {
+                    // From here on, pages of the newest snapshot may be
+                    // overwritten, so nobody may start from it. If the
+                    // transaction does not commit, the writer lock puts the
+                    // newest txnid back.
+                    l.set_txnid(t);
+                }
                 (t, env.read_meta((t & 1) as usize)?)
             }
             None => {
@@ -633,11 +650,11 @@ impl<'env> RwTxn<'env> {
         }
         self.core.dbs.get_mut()[MAIN_DBI as usize].db = main;
         for i in candidates {
-            let Some(name) = registry.name_of(i) else {
+            let Some((name, seq)) = registry.name_of(i) else {
                 continue;
             };
             if !matches!(self.core.find_named_db(&name), Ok(NamedDb::Found(_))) {
-                registry.close(Dbi(i as u32));
+                registry.close_at(i, seq);
             }
         }
     }
@@ -824,12 +841,14 @@ impl<'env> RwTxn<'env> {
         let mut slots = env.dbis.write();
         let unused = match self.core.choose_slot(&slots, name) {
             SlotChoice::Open(i) => {
+                let adopted = self.core.adopt_registration(&slots, i, name)?;
                 drop(slots);
-                if !self.core.adopt_registration(i, name)? && flags & MDB_CREATE != 0 {
-                    // The database was dropped in this transaction while
-                    // the name stayed open elsewhere. Create it again in
-                    // this slot.
-                    self.recreate_db(i, name, flags)?;
+                if let Adopted::Look { view, published } = adopted {
+                    if !self.core.look_up_registered(i, name, view, published)? {
+                        // The database was dropped, but an older snapshot
+                        // still has it and the name is open for that.
+                        self.recreate_db(i, name, view.seq, flags)?;
+                    }
                 }
                 return Ok(Dbi(i as u32));
             }
@@ -847,15 +866,7 @@ impl<'env> RwTxn<'env> {
         if let Some(dbi) = self.core.reopen_live_view(&mut slots, name) {
             return Ok(dbi);
         }
-        let main = self.core.dbs.borrow()[MAIN_DBI as usize];
-        if u32::from(main.db.flags) & (MDB_DUPSORT | MDB_INTEGERKEY) != 0 {
-            return Err(if flags & MDB_CREATE != 0 {
-                MdbError::Incompatible
-            } else {
-                MdbError::NotFound
-            }
-            .into());
-        }
+        self.check_main_for_named(flags)?;
         let (db, state) = self.find_or_create_named_db(name, flags)?;
         // Got info, register DBI in this txn and the environment.
         let entry = DbiSlot {
@@ -878,10 +889,12 @@ impl<'env> RwTxn<'env> {
         let seq = env.dbis.bump_seq(i);
         let (key_cmp, dup_cmp) = DbiRegistry::comparators(&slots[i], i, db.flags);
         drop(slots);
-        self.core.dbs.get_mut()[i] = TxnDb {
+        let view = &mut self.core.dbs.get_mut()[i];
+        *view = TxnDb {
             db,
             state,
             seq,
+            gen: view.next_gen(&db),
             key_cmp,
             dup_cmp,
             name_id: name_id(name),
@@ -893,21 +906,44 @@ impl<'env> RwTxn<'env> {
     /// `i` although this transaction dropped the database. It stores an
     /// empty record again, if the name is not in the main DB, and takes a
     /// new view of the slot.
-    fn recreate_db(&mut self, i: usize, name: &[u8], flags: u32) -> Result<()> {
+    ///
+    /// `seq` is the generation of the slot that had the name. If the handle
+    /// was closed since, the view is out of date at once, and its first use
+    /// fails with `MDB_BAD_DBI`.
+    fn recreate_db(&mut self, i: usize, name: &[u8], seq: u32, flags: u32) -> Result<()> {
+        self.check_main_for_named(flags)?;
         let (db, state) = self.find_or_create_named_db(name, flags)?;
         let registry = &self.core.env.dbis;
         let slots = registry.read();
         let (key_cmp, dup_cmp) = DbiRegistry::comparators(&slots[i], i, db.flags);
         drop(slots);
-        self.core.dbs.get_mut()[i] = TxnDb {
+        let view = &mut self.core.dbs.get_mut()[i];
+        *view = TxnDb {
             db,
             state,
-            seq: registry.seq_of(i),
+            seq,
+            gen: view.next_gen(&db),
             key_cmp,
             dup_cmp,
             name_id: name_id(name),
         };
         Ok(())
+    }
+
+    /// Refuses to open a named database if the flags of the main DB rule
+    /// them out. The error is `MDB_INCOMPATIBLE` with `MDB_CREATE`, and
+    /// `MDB_NOTFOUND` without.
+    fn check_main_for_named(&self, flags: u32) -> Result<()> {
+        let main = self.core.dbs.borrow()[MAIN_DBI as usize];
+        if u32::from(main.db.flags) & (MDB_DUPSORT | MDB_INTEGERKEY) == 0 {
+            return Ok(());
+        }
+        Err(if flags & MDB_CREATE != 0 {
+            MdbError::Incompatible
+        } else {
+            MdbError::NotFound
+        }
+        .into())
     }
 
     /// The search and the create branch of `mdb_dbi_open` (mdb.c 0.9 lines
@@ -1194,12 +1230,12 @@ impl<'env> RwTxn<'env> {
         }
         self.core.fresh_dbi(db, DB_VALID)?;
         let slot = self.open_slot(db.0 as usize, true);
-        let (db_name, db_flags) = {
+        let (db_name, db_flags, db_gen) = {
             let e = &self.core.dbs.borrow()[db.0 as usize];
-            (e.name_id, e.db.flags)
+            (e.name_id, e.db.flags, e.gen)
         };
         let gen = self.w.cursors.slot_mut(slot).map_or(0, |s| {
-            (s.db_name, s.db_flags) = (db_name, db_flags);
+            (s.db_name, s.db_flags, s.db_gen) = (db_name, db_flags, db_gen);
             s.gen
         });
         Ok(CursorId {
@@ -1280,8 +1316,11 @@ impl<'env> RwTxn<'env> {
             if !slot_db.is_some_and(|s| s.is_on(e)) {
                 return Err(MdbError::BadDbi.into());
             }
-            if e.state & DB_STALE != 0 && e.seq != self.core.env.dbis.seq_of(dbi) {
-                return Err(MdbError::BadDbi.into());
+            if e.state & DB_STALE != 0 {
+                let e = *e;
+                drop(dbs);
+                self.core.refreshed(Dbi(dbi as u32), e)?;
+                return self.cursor_get(id, key, data, op);
             }
             if let Some(kv) = step_in_place(&self.core, &mut self.w.cursors, slot, e, op) {
                 #[cfg(test)]
@@ -1435,12 +1474,20 @@ impl<'env> RwTxn<'env> {
     /// Every operation on a cursor handle checks this.
     ///
     /// [`Slot::is_on`]: crate::core::wcursor::Slot::is_on
+    ///
+    /// A record that is out of date is read again first. The operation could
+    /// otherwise change the old record.
     fn check_cursor_kind(&self, slot: usize) -> Result<()> {
-        let dbs = self.core.dbs.borrow();
-        let on = self.w.cursors.slot(slot).is_some_and(|s| {
-            let dbi = s.main.dbi;
-            dbs.get(dbi).is_some_and(|e| s.is_on(e))
-        });
+        const STALE: u8 = DB_VALID | DB_STALE;
+        let Some(s) = self.w.cursors.slot(slot) else {
+            return Err(MdbError::BadDbi.into());
+        };
+        let dbi = s.main.dbi;
+        let stale = self.core.dbs.borrow()[dbi].state & STALE == STALE;
+        if stale {
+            self.core.fresh_dbi(Dbi(dbi as u32), DB_VALID)?;
+        }
+        let on = s.is_on(&self.core.dbs.borrow()[dbi]);
         if on {
             Ok(())
         } else {
@@ -1451,6 +1498,8 @@ impl<'env> RwTxn<'env> {
     /// Fails with `MDB_BAD_DBI` if the handle of the database of a cursor
     /// was closed, e.g. by [`RwTxn::drop_db`].
     ///
+    /// A record that is out of date is read again first.
+    ///
     /// Operations that would search its tree call this. C's
     /// `mdb_page_search` fails the same way for a `DB_STALE` handle whose
     /// sequence number changed. The other operations fail anyway, because
@@ -1459,9 +1508,7 @@ impl<'env> RwTxn<'env> {
         self.check_cursor_kind(slot)?;
         let dbi = self.cur(CRef::main(slot)).dbi;
         let e = self.core.dbs.borrow()[dbi];
-        if e.state & DB_STALE != 0 && e.seq != self.core.env.dbis.seq_of(dbi) {
-            return Err(MdbError::BadDbi.into());
-        }
+        self.core.refreshed(Dbi(dbi as u32), e)?;
         Ok(())
     }
 

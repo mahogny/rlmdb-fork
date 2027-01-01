@@ -527,6 +527,42 @@ static void get_named(const char *what, MDB_txn *txn, MDB_dbi dbi)
 	say("%s", line);
 }
 
+/* A read cursor of a database without duplicates. Its handle is closed, and
+ * a database with duplicates gets the number. The renewed cursor works on
+ * that one. */
+static void cursor_renewed_on_other_db(void)
+{
+	MDB_env *env = open_env(0, 2);
+	MDB_txn *txn;
+	MDB_cursor *cur;
+	MDB_dbi plain, dup, again;
+	MDB_val k = val("k", 1), d = val("v", 1);
+	size_t n = 77;
+	write_gen(env, 0);
+	MUST(mdb_txn_begin(env, NULL, 0, &txn));
+	MUST(mdb_dbi_open(txn, "plain", MDB_CREATE, &plain));
+	MUST(mdb_dbi_open(txn, "dup", MDB_CREATE | MDB_DUPSORT, &dup));
+	MUST(mdb_put(txn, dup, &k, &d, 0));
+	d = val("w", 1);
+	MUST(mdb_put(txn, dup, &k, &d, 0));
+	MUST(mdb_txn_commit(txn));
+	mdb_dbi_close(env, dup);
+	MUST(mdb_txn_begin(env, NULL, MDB_RDONLY, &txn));
+	MUST(mdb_cursor_open(txn, plain, &cur));
+	mdb_txn_reset(txn);
+	mdb_dbi_close(env, plain);
+	MUST(mdb_txn_renew(txn));
+	MUST(mdb_dbi_open(txn, "dup", 0, &again));
+	say("same number: %d", again == plain);
+	rc_line("mdb_cursor_renew", mdb_cursor_renew(txn, cur));
+	rc_line("mdb_cursor_get(MDB_SET)", mdb_cursor_get(cur, &k, &d, MDB_SET));
+	rc_line("mdb_cursor_count", mdb_cursor_count(cur, &n));
+	say("count: %d", (int)n);
+	mdb_cursor_close(cur);
+	mdb_txn_abort(txn);
+	followup(env, 0);
+}
+
 /* A handle closed with mdb_dbi_close, used in a new transaction. */
 static void dbi_closed_then_new_txn(void)
 {
@@ -1531,6 +1567,7 @@ static const struct {
 	{"env_open_after_failed_open", env_open_after_failed_open},
 	{"set_mapsize_with_write_txn", set_mapsize_with_write_txn},
 	{"set_mapsize_with_read_txn", set_mapsize_with_read_txn},
+	{"cursor_renewed_on_other_db", cursor_renewed_on_other_db},
 	{"dbi_closed_then_new_txn", dbi_closed_then_new_txn},
 	{"dbi_closed_under_txn", dbi_closed_under_txn},
 	{"dbi_number_reused", dbi_number_reused},

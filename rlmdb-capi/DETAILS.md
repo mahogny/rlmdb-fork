@@ -1338,6 +1338,11 @@ With C:
   When all handles are in use, a nested transaction can open a database in
   place of one that it dropped. Its abort closes that handle
   (`KNOWN_C_BUGS.md` row 89).
+* <a id="diff-dbi-open-lookup"></a>**`mdb_dbi_open` of a name that has a
+  handle** looks the database up in the transaction. If it does not exist
+  there, the call creates it with `MDB_CREATE`, and returns `MDB_NOTFOUND`
+  without. C returns the handle, and its first use fails
+  ([row 99](../KNOWN_C_BUGS.md#row-99)).
 * <a id="diff-dbi-closed"></a>**A handle closed while a transaction uses
   it** gives `MDB_BAD_DBI` in that transaction. It does so also when
   another database has got the number of the handle since. In C the

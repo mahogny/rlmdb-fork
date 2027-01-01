@@ -21,6 +21,11 @@
 //! write error. The Rust tool ignores `SIGPIPE` too, because the Rust
 //! runtime does. The other signals terminate it, because installing
 //! handlers would need `unsafe`.
+//!
+//! If the tool is started with standard output closed (`>&-`), C reports a
+//! bad file descriptor. This tool succeeds and the copy is lost. The Rust
+//! runtime opens `/dev/null` in place of a closed standard stream before
+//! `main` runs, so the tool cannot see the difference.
 
 use std::path::Path;
 

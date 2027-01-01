@@ -82,9 +82,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use crate::core::reader::{LocalReaders, LocalSlot};
 use crate::error::{Error, Result};
@@ -99,7 +100,15 @@ pub(crate) struct LocalShared {
     /// set-up of a new file and the meta-page snapshot of a plain copy.
     /// While one holder has it, nobody else in this process writes a meta
     /// page.
-    writer: Mutex<()>,
+    ///
+    /// The value is the handle that holds the lock: its
+    /// `Environment::id`, or [`NO_OWNER`]. It is `None` while the lock is
+    /// free. A plain `Mutex<()>` held for the whole transaction would not
+    /// do. Nobody could release it after a transaction was leaked with
+    /// `mem::forget` ([`LocalShared::abandon_writer`]).
+    writer: Mutex<Option<u64>>,
+    /// Signalled when `writer` becomes free.
+    writer_free: Condvar,
     /// Held while a handle extends the data file to its map size. The
     /// length is read and set in two steps. Without this lock, a handle
     /// with a smaller map could shorten the file that another handle has
@@ -143,7 +152,8 @@ const TXNID_UNKNOWN: u64 = !0;
 impl Default for LocalShared {
     fn default() -> Self {
         LocalShared {
-            writer: Mutex::new(()),
+            writer: Mutex::new(None),
+            writer_free: Condvar::new(),
             length: Mutex::new(()),
             txnid: AtomicU64::new(TXNID_UNKNOWN),
             readers: LocalReaders::default(),
@@ -153,17 +163,46 @@ impl Default for LocalShared {
 }
 
 impl LocalShared {
-    /// Locks the writer lock, for as long as the guard lives.
-    pub(crate) fn lock_writer(&self) -> MutexGuard<'_, ()> {
+    fn writer_state(&self) -> MutexGuard<'_, Option<u64>> {
         self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Locks the writer lock, for as long as the guard lives.
+    ///
+    /// `owner` is the `Environment::id` of a handle whose write transaction
+    /// takes the lock. Others pass [`NO_OWNER`].
+    pub(crate) fn lock_writer(&self, owner: u64) -> LocalWriter<'_> {
+        let mut holder = self.writer_state();
+        while holder.is_some() {
+            holder = self
+                .writer_free
+                .wait(holder)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        *holder = Some(owner);
+        LocalWriter::new(self)
+    }
+
     /// Locks the writer lock if nobody holds it, this thread included.
-    pub(crate) fn try_lock_writer(&self) -> Option<MutexGuard<'_, ()>> {
-        match self.writer.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
+    pub(crate) fn try_lock_writer(&self, owner: u64) -> Option<LocalWriter<'_>> {
+        let mut holder = self.writer_state();
+        if holder.is_some() {
+            return None;
+        }
+        *holder = Some(owner);
+        Some(LocalWriter::new(self))
+    }
+
+    /// For the close of the handle `owner`: releases the writer lock if a
+    /// write transaction of the handle still holds it. The transaction was
+    /// leaked with `mem::forget`. It can never run again, because it
+    /// borrowed the handle.
+    pub(crate) fn abandon_writer(&self, owner: u64) {
+        let mut holder = self.writer_state();
+        if *holder == Some(owner) {
+            *holder = None;
+            drop(holder);
+            self.writer_free.notify_one();
         }
     }
 
@@ -225,7 +264,7 @@ impl LocalShared {
     ///   transaction of ours ran.
     /// * A rollback of another process (`Environment::rollback`). After
     ///   it, the newest meta page is older than what we know.
-    pub(crate) fn adopt_txnid(&self, _writer: &MutexGuard<'_, ()>, newest: u64) -> bool {
+    pub(crate) fn adopt_txnid(&self, _writer: &LocalWriter<'_>, newest: u64) -> bool {
         self.txnid.swap(newest, Ordering::SeqCst) != newest
     }
 
@@ -241,6 +280,34 @@ impl LocalShared {
         let _ = self
             .txnid
             .compare_exchange(TXNID_UNKNOWN, newest, order, order);
+    }
+}
+
+/// The holder of the writer lock of a [`LocalShared`] that is no write
+/// transaction. `Environment::id` is never 0.
+pub(crate) const NO_OWNER: u64 = 0;
+
+/// The locked writer lock of a [`LocalShared`]. Dropping it unlocks.
+#[derive(Debug)]
+pub(crate) struct LocalWriter<'a> {
+    shared: &'a LocalShared,
+    /// Keeps the type on the thread that took the lock, as a `MutexGuard`.
+    _not_send: PhantomData<MutexGuard<'a, ()>>,
+}
+
+impl<'a> LocalWriter<'a> {
+    fn new(shared: &'a LocalShared) -> Self {
+        LocalWriter {
+            shared,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+impl Drop for LocalWriter<'_> {
+    fn drop(&mut self) {
+        *self.shared.writer_state() = None;
+        self.shared.writer_free.notify_one();
     }
 }
 
@@ -562,6 +629,8 @@ fn canonical_key(path: &Path, no_sub_dir: bool) -> Result<PathBuf> {
     }
     match path.canonicalize() {
         Ok(p) => Ok(p),
+        // C opens "" itself, and the OS says so.
+        Err(e) if path.as_os_str().is_empty() => Err(e.into()),
         Err(_) => {
             let file = path.file_name().ok_or_else(Error::einval)?;
             let parent = match path.parent() {
@@ -600,6 +669,19 @@ mod tests {
     use crate::error::MdbError;
     use crate::flags::{EnvironmentFlags, WriteFlags};
     use crate::format::layout::Format;
+
+    /// An empty path fails with the error of the OS, as in C, and not with
+    /// `EINVAL`.
+    #[test]
+    fn an_empty_path_is_not_found() {
+        let rc = Environment::builder()
+            .flags(EnvironmentFlags::NO_SUB_DIR)
+            .open(Path::new(""));
+        let Err(crate::error::Error::Io(e)) = rc else {
+            panic!("the open did not fail with an error of the OS");
+        };
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    }
 
     /// The number of shared claims, 0 for an exclusive one.
     fn handles<S>(u: &Use<S>) -> usize {

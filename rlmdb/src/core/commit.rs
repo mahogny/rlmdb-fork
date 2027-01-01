@@ -144,10 +144,7 @@ impl<'env> RwTxn<'env> {
             if e.state & DB_DIRTY == 0 {
                 continue;
             }
-            if e.seq != self.core.env.dbis.seq_of(i) {
-                return Err(MdbError::BadDbi.into());
-            }
-            let name = self.core.env.dbis.name_of(i).ok_or(MdbError::BadDbi)?;
+            let name = self.core.env.dbis.name_at(i, e.seq)?;
             let rec: [u8; 48] = e.db.to_bytes();
             self.put_at(mc, &name, PutData::bytes(&rec), u32::from(F_SUBDATA))?;
         }

@@ -1065,6 +1065,9 @@ impl<'env> RwTxn<'env> {
                 Err(e) if e.not_found() => return Ok(true),
                 Err(e) => return Err(e),
             };
+            // A handle can appear after the check above. Its record must be
+            // read before the drop, or the pages of the tree would leak.
+            self.core.fresh_dbi(db, crate::core::dbi::DB_VALID)?;
             self.mdb_drop(db.0 as usize, true)?;
             // C: any failure to find a first record ends the loop.
             match self.cursor_get(id, None, None, CursorOp::First) {
@@ -1079,16 +1082,15 @@ impl<'env> RwTxn<'env> {
     /// database was opened by the transaction, or it was open in the
     /// environment when the transaction began and has not been looked at
     /// yet.
+    ///
+    /// A database that another transaction opened since counts too. Its
+    /// handle can be in the slot of a database that this transaction
+    /// dropped. C overlooks it at first and then fails with `EINVAL`.
     fn named_dbi_open(&self) -> bool {
         let dbs = self.core.dbs.borrow();
         let slots = self.core.env.dbis.read();
         (CORE_DBS as usize..dbs.len()).any(|i| {
-            let state = dbs[i].state;
-            if state != 0 {
-                state & crate::core::dbi::DB_VALID != 0
-            } else {
-                slots.get(i).is_some_and(|s| s.valid)
-            }
+            dbs[i].state & crate::core::dbi::DB_VALID != 0 || slots.get(i).is_some_and(|s| s.valid)
         })
     }
 
@@ -1106,20 +1108,19 @@ impl<'env> RwTxn<'env> {
         let rc = rc.and_then(|()| {
             // Can't delete the main DB.
             if del && dbi >= CORE_DBS as usize {
-                let name = self.core.env.dbis.name_of(dbi).ok_or(MdbError::BadDbi)?;
+                let seq = self.core.dbs.borrow()[dbi].seq;
+                let registration = self.core.env.dbis.registration(dbi, seq)?;
+                let name = registration.name.clone().ok_or(MdbError::BadDbi)?;
                 if let Err(e) = self.del0(MAIN_DBI as usize, &name, None, u32::from(F_SUBDATA)) {
                     self.w.flags |= TXN_ERROR;
                     return Err(e);
                 }
                 self.core.dbs.get_mut()[dbi].state = DB_STALE;
-                let seq = self.core.env.dbis.seq_of(dbi);
                 if self.nested.is_some() {
                     self.core.env.dbis.reserve(dbi, name_id(&name));
                 }
-                if let Some(slot) = self.core.env.dbis.read().get(dbi).cloned() {
-                    self.w.dropped.push((dbi, slot, seq));
-                }
-                self.core.env.dbis.close(crate::core::Dbi(dbi as u32));
+                self.w.dropped.push((dbi, registration, seq));
+                self.core.env.dbis.close_at(dbi, seq);
             } else {
                 // Reset the DB record, mark it dirty.
                 let e = &mut self.core.dbs.get_mut()[dbi];
@@ -1177,7 +1178,7 @@ impl<'env> RwTxn<'env> {
         // walk is over branch pages that share children. It would put the
         // shared pages on the free list once per path to them
         // (`KNOWN_C_BUGS.md` row 50).
-        let limit = self.core.next_pgno;
+        let limit = self.core.page_limit();
         let mut visits = 0u64;
         while self.cur(mc).snum > 0 {
             visits += 1;

@@ -274,3 +274,340 @@ fn count_any(env: &Environment, name: &str) -> usize {
     let db = txn.open_db(Some(name)).unwrap();
     txn.stat(db).unwrap().entries
 }
+
+fn code<T: std::fmt::Debug>(rc: &Result<T>) -> i32 {
+    rc.as_ref().map_or_else(|e| e.to_err_code(), |_| 0)
+}
+
+/// A named database with [`fill`]ed contents, committed.
+fn make(env: &Environment, name: &str, tag: u8) -> Dbi {
+    let mut txn = env.begin_rw_txn().unwrap();
+    let db = txn.create_db(Some(name), CREATE).unwrap();
+    fill(&mut txn, db, tag);
+    txn.commit().unwrap();
+    db
+}
+
+/// A reader does not get a handle of a database that is not in its
+/// snapshot, also while the writer that creates it has not committed. It got
+/// one, and after the writer aborted the handle named another database.
+#[test]
+fn a_reader_gets_no_handle_of_an_uncommitted_database() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    let reader = env.begin_ro_txn().unwrap();
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.create_db(Some("a"), CREATE).unwrap();
+    is(reader.open_db(Some("a")), MdbError::NotFound);
+    txn.abort();
+    drop(reader);
+
+    // The writer replaces a database that the reader can still see. The
+    // handle stands for the new one.
+    let a = make(&env, "a", 1);
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.drop_db(a).unwrap();
+    txn.create_db(Some("a"), CREATE).unwrap();
+    let reader = env.begin_ro_txn().unwrap();
+    is(reader.open_db(Some("a")), MdbError::BadDbi);
+}
+
+/// A reader of an old snapshot opens a database that was dropped since. The
+/// name stays open. Creating the database must still create it.
+#[test]
+fn a_dropped_database_is_created_although_its_name_is_open() {
+    for commit in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path(), Format::V09, 8);
+        let a = make(&env, "a", 1);
+        let reader = env.begin_ro_txn().unwrap();
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.drop_db(a).unwrap();
+        txn.commit().unwrap();
+        reader.open_db(Some("a")).unwrap();
+        if commit {
+            reader.commit().unwrap();
+        } else {
+            reader.abort();
+        }
+        is(env.open_db(Some("a")), MdbError::NotFound);
+        make(&env, "a", 2);
+        churn(&env);
+        assert_eq!(count(&env, "a", 2), 300);
+
+        // The same while the drop is not committed yet.
+        let mut txn = env.begin_rw_txn().unwrap();
+        let a = txn.open_db(Some("a")).unwrap();
+        txn.drop_db(a).unwrap();
+        env.open_db(Some("a")).unwrap();
+        is(txn.open_db(Some("a")), MdbError::NotFound);
+        let a = txn.create_db(Some("a"), CREATE).unwrap();
+        fill(&mut txn, a, 3);
+        txn.commit().unwrap();
+        churn(&env);
+        assert_eq!(count(&env, "a", 3), 300);
+    }
+}
+
+/// Emptying the main DB of a 1.0 file is refused while another transaction
+/// has a named database open, also in the slot of one that was dropped. The
+/// pages of that database leaked.
+#[test]
+fn clearing_the_main_db_sees_every_open_handle() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V10, 8);
+    let a = make(&env, "a", 1);
+    let b = make(&env, "b", 2);
+    env.close_db(b);
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.drop_db(a).unwrap();
+    let b = env.open_db(Some("b")).unwrap();
+    assert_eq!(a, b);
+    is(txn.clear_db(Dbi::MAIN), MdbError::DbisBusy);
+    env.close_db(b);
+    txn.clear_db(Dbi::MAIN).unwrap();
+    txn.commit().unwrap();
+    let txn = env.begin_ro_txn().unwrap();
+    assert_eq!(txn.stat(Dbi::MAIN).unwrap().entries, 0);
+}
+
+fn reverse(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    b.cmp(a)
+}
+
+/// A nested transaction drops a database, creates it again with an order of
+/// its own, drops that too and aborts. The database of the parent keeps the
+/// order it had.
+#[test]
+fn an_abort_drops_the_order_of_a_recreated_database() {
+    for twice in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path(), Format::V09, 8);
+        let a = make(&env, "a", 1);
+        let mut txn = env.begin_rw_txn().unwrap();
+        txn.put(a, &5u32.to_be_bytes(), &[1; 100], NONE).unwrap();
+        let mut child = txn.begin_nested_txn().unwrap();
+        child.drop_db(a).unwrap();
+        let new = child.create_db(Some("a"), CREATE).unwrap();
+        child.set_compare(new, Some(reverse)).unwrap();
+        if twice {
+            child.drop_db(new).unwrap();
+        }
+        child.abort();
+        txn.commit().unwrap();
+        let txn = env.begin_ro_txn().unwrap();
+        for i in 0..300u32 {
+            assert!(txn.get(a, &i.to_be_bytes()).unwrap().is_some(), "{i}");
+        }
+    }
+}
+
+/// A handle is closed and opened again by another transaction while a write
+/// transaction has a cursor on the database. The changes that the cursor
+/// makes are kept.
+#[test]
+fn a_cursor_write_after_a_reopen_is_kept() {
+    for put in [false, true] {
+        let dir = common::tempdir();
+        let env = env(dir.path(), Format::V09, 8);
+        let a = make(&env, "a", 1);
+        let mut txn = env.begin_rw_txn().unwrap();
+        let c = txn.open_cursor(a).unwrap();
+        let key = 7u32.to_be_bytes();
+        txn.cursor_get(c, Some(&key), None, CursorOp::SetKey)
+            .unwrap();
+        env.close_db(a);
+        env.open_db(Some("a")).unwrap();
+        assert_eq!(txn.open_db(Some("a")).unwrap(), a);
+        if put {
+            txn.cursor_put(c, b"new", &[1; 200], NONE).unwrap();
+            assert!(txn.get(a, b"new").unwrap().is_some());
+        } else {
+            txn.cursor_del(c, NONE).unwrap();
+            assert!(txn.get(a, &key).unwrap().is_none());
+        }
+        txn.commit().unwrap();
+        churn(&env);
+        assert_eq!(count(&env, "a", 1), if put { 301 } else { 299 });
+    }
+}
+
+/// A cursor is on a page of a database that is then dropped through a handle
+/// in another slot, and created again in the slot of the cursor. The cursor
+/// is refused, because its page is gone.
+#[test]
+fn a_cursor_does_not_survive_a_drop_through_another_slot() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    let a = make(&env, "a", 1);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let c = txn.open_cursor(a).unwrap();
+    txn.cursor_get(c, None, None, CursorOp::First).unwrap();
+    env.close_db(a);
+    let mut child = txn.begin_nested_txn().unwrap();
+    child.create_db(Some("b"), CREATE).unwrap();
+    child.open_db(Some("a")).unwrap();
+    child.abort();
+    let other = txn.open_db(Some("a")).unwrap();
+    assert_ne!(other, a);
+    txn.drop_db(other).unwrap();
+    let again = txn.create_db(Some("a"), CREATE).unwrap();
+    if again == a {
+        is(txn.cursor_del(c, NONE), MdbError::BadDbi);
+        is(
+            txn.cursor_get(c, None, None, CursorOp::Next),
+            MdbError::BadDbi,
+        );
+    }
+    fill(&mut txn, again, 2);
+    txn.commit().unwrap();
+    churn(&env);
+    assert_eq!(count(&env, "a", 2), 300);
+}
+
+/// A nested transaction drops a database that its parent has not used yet,
+/// and aborts. The handle stays usable.
+#[test]
+fn a_handle_that_the_parent_did_not_use_is_reopened() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    let a = make(&env, "a", 1);
+    let mut txn = env.begin_rw_txn().unwrap();
+    let mut child = txn.begin_nested_txn().unwrap();
+    child.drop_db(a).unwrap();
+    child.abort();
+    assert!(txn.get(a, &1u32.to_be_bytes()).unwrap().is_some());
+}
+
+/// A nested transaction drops a database that its parent created again. A
+/// reader of the old snapshot opens the name in another slot, and the nested
+/// transaction aborts. Only one handle may name the database afterwards.
+/// With two, a transaction that uses both loses changes.
+#[test]
+fn an_abort_leaves_one_handle_of_a_database() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    let old = make(&env, "a", 1);
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.drop_db(old).unwrap();
+    let a = txn.create_db(Some("a"), CREATE).unwrap();
+    fill(&mut txn, a, 2);
+    let mut child = txn.begin_nested_txn().unwrap();
+    child.drop_db(a).unwrap();
+    let seen = env.open_db(Some("a"));
+    child.abort();
+    txn.commit().unwrap();
+
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.put(a, b"new", b"", NONE).unwrap();
+    if let Ok(other) = seen {
+        if other != a {
+            let rc = txn.put(other, b"other", b"", NONE);
+            assert!(rc.is_err(), "two handles name the database");
+        }
+    }
+    txn.commit().unwrap();
+    let txn = env.begin_ro_txn().unwrap();
+    assert!(txn.get(a, b"new").unwrap().is_some());
+}
+
+/// A transaction drops a database through one handle while it has an old
+/// view of it in another slot. An aborted nested transaction that opens the
+/// old slot again must not bring the dropped database back.
+#[test]
+fn an_abort_does_not_revive_a_dropped_database() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V10, 8);
+    let first = make(&env, "first", 1);
+    let a = make(&env, "a", 1);
+    let mut txn = env.begin_rw_txn().unwrap();
+    txn.get(a, b"k").unwrap();
+    env.close_db(a);
+    env.close_db(first);
+    // The lowest free slot is that of `first`.
+    let other = txn.open_db(Some("a")).unwrap();
+    assert_eq!(other, first);
+    txn.drop_db(other).unwrap();
+    txn.create_db(Some("b"), CREATE).unwrap();
+    let child = txn.begin_nested_txn().unwrap();
+    // A reader of the old snapshot opens the name in its old slot.
+    let seen = env.open_db(Some("a"));
+    child.abort();
+    is(txn.open_db(Some("a")), MdbError::NotFound);
+    if let Ok(h) = seen {
+        assert!(txn.stat(h).is_err(), "the dropped database is back");
+    }
+    txn.commit().unwrap();
+}
+
+/// Threads open databases by name while another closes handles all the
+/// time. A handle may turn out to be closed, but it never names another
+/// database.
+#[test]
+fn a_handle_never_names_another_database() {
+    let dir = common::tempdir();
+    let env = env(dir.path(), Format::V09, 8);
+    const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+    for (i, name) in NAMES.iter().enumerate() {
+        make(&env, name, i as u8);
+    }
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let done = || std::time::Instant::now() > end;
+    let fine = [
+        0,
+        MdbError::BadDbi.to_err_code(),
+        MdbError::DbsFull.to_err_code(),
+    ];
+    std::thread::scope(|s| {
+        for t in 0..2usize {
+            let (env, done) = (&env, &done);
+            s.spawn(move || {
+                for i in t.. {
+                    if done() {
+                        return;
+                    }
+                    let _ = env.open_db(Some(NAMES[i % 5]));
+                    for n in 2..8 {
+                        env.close_db(Dbi::from_raw(n));
+                    }
+                }
+            });
+            s.spawn(move || {
+                for i in t.. {
+                    if done() {
+                        return;
+                    }
+                    let tag = i % 5;
+                    let txn = env.begin_ro_txn().unwrap();
+                    let db = txn.open_db(Some(NAMES[tag]));
+                    assert!(fine.contains(&code(&db)), "{db:?}");
+                    let Ok(db) = db else { continue };
+                    let got = txn.get(db, &1u32.to_be_bytes());
+                    assert!(fine.contains(&code(&got)), "{got:?}");
+                    if let Ok(got) = got {
+                        assert_eq!(got.unwrap()[0], tag as u8);
+                    }
+                }
+            });
+        }
+        s.spawn(|| {
+            for i in 0.. {
+                if done() {
+                    return;
+                }
+                let tag = i % 5;
+                let mut txn = env.begin_rw_txn().unwrap();
+                let Ok(db) = txn.open_db(Some(NAMES[tag])) else {
+                    continue;
+                };
+                let put = txn.put(db, &(i as u32 % 300).to_be_bytes(), &[tag as u8; 200], NONE);
+                assert!(fine.contains(&code(&put)), "{put:?}");
+                let rc = txn.commit();
+                assert!(fine.contains(&code(&rc)), "{rc:?}");
+            }
+        });
+    });
+    for (i, name) in NAMES.iter().enumerate() {
+        assert_eq!(count(&env, name, i as u8), 300);
+    }
+}

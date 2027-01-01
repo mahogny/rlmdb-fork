@@ -304,6 +304,8 @@ pub(crate) struct Slot {
     /// [`Slot::is_on`]. Not set for the cursors that the library opens.
     pub(crate) db_name: u64,
     pub(crate) db_flags: u16,
+    /// The [`TxnDb::gen`] of the view that the cursor was opened on.
+    pub(crate) db_gen: u8,
 }
 
 impl Slot {
@@ -317,12 +319,15 @@ impl Slot {
     /// items out of order. So it is refused (`KNOWN_C_BUGS.md` row 96).
     ///
     /// A database of the same name and flags is accepted. It is the one
-    /// that was dropped, created again. The main DB has no name and can
+    /// that was dropped, created again. But if the drop was made through a
+    /// handle in another slot, the cursor was not reset and can be on pages
+    /// that are gone. [`TxnDb::gen`] differs then. The main DB has no name and can
     /// change its flags. There the cursor only has to have a sub-cursor
     /// exactly if the database has duplicates.
     pub(crate) fn is_on(&self, e: &TxnDb) -> bool {
         let same_flags = self.main.dbi < CORE_DBS as usize || e.db.flags == self.db_flags;
         e.name_id == self.db_name
+            && e.gen == self.db_gen
             && same_flags
             && self.x.is_some() == (u32::from(e.db.flags) & MDB_DUPSORT != 0)
     }
@@ -439,6 +444,7 @@ impl Arena {
                     live: true,
                     gen: 0,
                     owner: self.depth,
+                    db_gen: 0,
                     db_name: 0,
                     db_flags: 0,
                 });
@@ -478,6 +484,7 @@ impl Arena {
                     live: true,
                     gen: 0,
                     owner,
+                    db_gen: 0,
                     db_name: 0,
                     db_flags: 0,
                 });
@@ -694,7 +701,14 @@ fn load_read<'t>(
     } else {
         None
     };
-    let snum = w.snum.min(CURSOR_STACK);
+    // An unpositioned cursor can still have the stack of its last position.
+    // Nothing reads that stack, and its pages may be gone. Looking them up
+    // could then fail. C does not look at them either.
+    let snum = if w.flags & C_INITIALIZED != 0 {
+        w.snum.min(CURSOR_STACK)
+    } else {
+        0
+    };
     out.walk = w.walk;
     out.load(w.flags, &w.ki, snum, w.top, sub, |i| match sub {
         Some(sp) if i == 0 => Ok(sp),
@@ -1718,10 +1732,7 @@ impl<'env> RwTxn<'env> {
         if dbi >= CORE_DBS as usize && self.dbflag(mc) & (DB_DIRTY | DB_DUPDATA) == 0 {
             // Touch DB record of named DB.
             let entry = self.core.dbs.borrow()[dbi];
-            if entry.seq != self.core.env.dbis.seq_of(dbi) {
-                return Err(MdbError::BadDbi.into());
-            }
-            let name = self.core.env.dbis.name_of(dbi).ok_or(MdbError::BadDbi)?;
+            let name = self.core.env.dbis.name_at(dbi, entry.seq)?;
             let slot = self.open_slot(MAIN_DBI as usize, false);
             let rc = self.page_search_modify(CRef::main(slot), Some(&name), 0);
             self.close_slot(slot);
@@ -1976,7 +1987,13 @@ mod tests {
         k
     }
 
+    /// The two cursors are in the same state. The stack of an unpositioned
+    /// cursor is never read, so it may differ.
     fn same_state(a: &WCursor, b: &WCursor) {
+        if !a.is_init() && !b.is_init() {
+            assert_eq!((a.flags, a.subp), (b.flags, b.subp));
+            return;
+        }
         assert_eq!(
             (a.snum, a.top, a.flags, a.subp),
             (b.snum, b.top, b.flags, b.subp)
