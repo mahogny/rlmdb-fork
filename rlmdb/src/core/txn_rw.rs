@@ -1501,9 +1501,10 @@ impl<'env> RwTxn<'env> {
         if flags & !valid != 0 {
             return Err(Error::einval());
         }
-        self.check_cursor_kind(slot)?;
         if flags & MDB_CURRENT == 0 {
             self.check_cursor_db(slot)?;
+        } else {
+            self.check_cursor_kind(slot)?;
         }
         self.put_at(CRef::main(slot), key, data, flags & !MDB_NOSPILL)
     }
@@ -1516,38 +1517,61 @@ impl<'env> RwTxn<'env> {
     ///
     /// A record that is out of date is read again first. The operation could
     /// otherwise change the old record.
+    #[inline]
     fn check_cursor_kind(&self, slot: usize) -> Result<()> {
-        const STALE: u8 = DB_VALID | DB_STALE;
-        let Some(s) = self.w.cursors.slot(slot) else {
-            return Err(MdbError::BadDbi.into());
-        };
-        let dbi = s.main.dbi;
-        let stale = self.core.dbs.borrow()[dbi].state & STALE == STALE;
-        if stale {
-            self.core.fresh_dbi(Dbi(dbi as u32), DB_VALID)?;
-        }
-        let on = s.is_on(&self.core.dbs.borrow()[dbi]);
-        if on {
-            Ok(())
-        } else {
-            Err(MdbError::BadDbi.into())
+        match self.cursor_on_current_record(slot) {
+            Some(true) => Ok(()),
+            Some(false) => Err(MdbError::BadDbi.into()),
+            None => self.check_stale_cursor(slot, false),
         }
     }
 
     /// Fails with `MDB_BAD_DBI` if the handle of the database of a cursor
-    /// was closed, e.g. by [`RwTxn::drop_db`].
-    ///
-    /// A record that is out of date is read again first.
+    /// was closed, e.g. by [`RwTxn::drop_db`]. It makes the check of
+    /// [`RwTxn::check_cursor_kind`] too.
     ///
     /// Operations that would search its tree call this. C's
     /// `mdb_page_search` fails the same way for a `DB_STALE` handle whose
     /// sequence number changed. The other operations fail anyway, because
     /// the cursor is unpositioned.
+    #[inline]
     fn check_cursor_db(&self, slot: usize) -> Result<()> {
-        self.check_cursor_kind(slot)?;
-        let dbi = self.cur(CRef::main(slot)).dbi;
-        let e = self.core.dbs.borrow()[dbi];
-        self.core.refreshed(Dbi(dbi as u32), e)?;
+        match self.cursor_on_current_record(slot) {
+            Some(true) => Ok(()),
+            Some(false) => Err(MdbError::BadDbi.into()),
+            None => self.check_stale_cursor(slot, true),
+        }
+    }
+
+    /// Whether the DBI slot of a cursor still holds the database that the
+    /// cursor was opened on. Returns `None` if the record of the database is
+    /// out of date, so that it must be read again first.
+    #[inline]
+    fn cursor_on_current_record(&self, slot: usize) -> Option<bool> {
+        let Some(s) = self.w.cursors.slot(slot) else {
+            return Some(false);
+        };
+        let dbs = self.core.dbs.borrow();
+        let entry = &dbs[s.main.dbi];
+        (entry.state & DB_STALE == 0).then(|| s.is_on(entry))
+    }
+
+    /// The rest of [`RwTxn::check_cursor_kind`] for a record that is out of
+    /// date, or with `searches` that of [`RwTxn::check_cursor_db`].
+    #[cold]
+    fn check_stale_cursor(&self, slot: usize, searches: bool) -> Result<()> {
+        let s = self.w.cursors.slot(slot).ok_or(MdbError::BadDbi)?;
+        let dbi = s.main.dbi;
+        if self.core.dbs.borrow()[dbi].state & DB_VALID != 0 {
+            self.core.fresh_dbi(Dbi(dbi as u32), DB_VALID)?;
+        }
+        let entry = self.core.dbs.borrow()[dbi];
+        if !s.is_on(&entry) {
+            return Err(MdbError::BadDbi.into());
+        }
+        if searches {
+            self.core.refreshed(Dbi(dbi as u32), entry)?;
+        }
         Ok(())
     }
 
