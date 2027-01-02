@@ -609,7 +609,7 @@ fn key_at<'t>(mp: PageRef<'t>, ksize: usize, i: usize) -> Result<(&'t [u8], &'t 
 
 /// Compares `key` with the stored key at index `i` of `mp`. For `ksize`
 /// see [`key_at`].
-fn cmp_at(
+pub(crate) fn cmp_at(
     cmp: Comparator,
     key: &[u8],
     mp: PageRef<'_>,
