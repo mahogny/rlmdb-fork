@@ -1416,21 +1416,27 @@ impl<'env> RwTxn<'env> {
     ) -> Result<()> {
         let mut nflags = flags & NODE_ADD_FLAGS;
         let nodemax = self.core.env.node_max();
+        let l = self.layout();
+        let w = self.cur(mc);
+        let (ki, is_sub) = (w.ki_top(), w.is_sub());
+        // The page is looked up once. A node that fits it goes in through
+        // this reference.
+        let page = self.top_page_mut(mc)?;
         let (is_leaf2, room) = {
-            let p = self.top_page(mc)?;
+            let p = PageRef::with_layout(page, l).ok_or_else(corrupted)?;
             if !p.is_leaf() {
                 return Err(corrupted());
             }
             (p.is_leaf2(), p.size_left())
         };
-        if is_leaf2 && !self.cur(mc).is_sub() {
+        if is_leaf2 && !is_sub {
             // See `put_item`.
             return Err(corrupted());
         }
         let nsize = if is_leaf2 {
             key.len()
         } else {
-            leaf_size(self.layout(), nodemax, key.len(), rdata.size)
+            leaf_size(l, nodemax, key.len(), rdata.size)
         };
         if room < nsize {
             if flags & u32::from(F_DUPDATA | F_SUBDATA) == u32::from(F_DUPDATA) {
@@ -1442,8 +1448,14 @@ impl<'env> RwTxn<'env> {
             return self.page_split(mc, key, Some(rdata), P_INVALID, nflags);
         }
         // There is room already in this leaf page.
-        let ki = self.cur(mc).ki_top();
-        self.node_add(mc, ki, key, Some(rdata), 0, nflags)?;
+        let inline = !is_leaf2
+            && nflags & u32::from(F_BIGDATA) == 0
+            && !overflows_node(l, nodemax, key.len(), rdata.size);
+        if !inline {
+            self.node_add(mc, ki, key, Some(rdata), 0, nflags)?;
+        } else if !add_inline_node(l, page, room, ki, key, rdata, nflags)? {
+            return self.page_full();
+        }
         if !insert_key {
             return Ok(());
         }
@@ -1743,12 +1755,11 @@ impl<'env> RwTxn<'env> {
                     None => self.top_page_mut(mc)?,
                 };
             } else {
-                node_size += l.node_data_len(d.size);
-                body = if flags & MDB_RESERVE != 0 {
-                    NodeBody::Reserve(d.size)
-                } else {
-                    NodeBody::Inline(d.bytes)
-                };
+                let room = (room + 2) as usize;
+                if !add_inline_node(l, page, room, indx, key, d, flags)? {
+                    return self.page_full();
+                }
+                return Ok(());
             }
         }
         node_size = even(node_size);
@@ -1806,6 +1817,34 @@ struct SubpageSrc<'a> {
     olddata_size: usize,
     fp_flags: u16,
     fp_pad: u16,
+}
+
+/// The part of `mdb_node_add` for a leaf node with its data in the page:
+/// puts the node in `page` at index `indx`. `room` is the free space of the
+/// page. Returns `false` if the node does not fit.
+#[inline]
+fn add_inline_node(
+    l: &Layout,
+    page: &mut [u8],
+    room: usize,
+    indx: usize,
+    key: &[u8],
+    data: &NodeVal<'_>,
+    flags: u32,
+) -> Result<bool> {
+    let node_size = even(NODE_SIZE + l.node_key_len(key.len()) + l.node_data_len(data.size));
+    // The node needs its pointer too.
+    if node_size + 2 > room {
+        return Ok(false);
+    }
+    let body = if flags & MDB_RESERVE != 0 {
+        NodeBody::Reserve(data.size)
+    } else {
+        NodeBody::Inline(data.bytes)
+    };
+    page_ops::insert_node(l, page, indx, node_size, key, flags as u16, body)
+        .ok_or_else(corrupted)?;
+    Ok(true)
 }
 
 /// Builds a page or sub-page `mp` from the old sub-page `fp`, grown by
