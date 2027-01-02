@@ -139,7 +139,7 @@ use crate::core::txn_rw::{RwTxn, TXN_ERROR, TXN_SPILLS};
 use crate::error::{MdbError, Result};
 use crate::format::node::{F_DUPDATA, F_SUBDATA};
 use crate::format::page::P_DIRTY;
-use crate::format::{Db, Layout, PageRef};
+use crate::format::{Db, Layout, NodeRef, PageRef};
 
 /// The page number recorded in `pg[0]` of a sub-cursor whose tree is a
 /// `P_SUBP` sub-page. The page lives in the current leaf node of the main
@@ -776,6 +776,61 @@ pub(crate) fn write_back(arena: &mut Arena, c: CRef, mc: &Cursor<'_>, mx: Option
     }
 }
 
+/// The work of [`RwTxn::xcursor_init1`]: puts the sub-cursor `x` on the
+/// duplicates in `node`. `parent_flags` are the flags of the database.
+/// Returns the sub-page, or `None` if the duplicates are in a sub-DB.
+#[inline]
+fn init_sub<'t>(
+    node: NodeRef<'t>,
+    parent_flags: u32,
+    x: &mut XState,
+) -> Result<Option<PageRef<'t>>> {
+    let data = node.inline_data().ok_or_else(corrupted)?;
+    let (sub_db, subpage) = if node.is_subdata() {
+        (Db::read(data).ok_or_else(corrupted)?, None)
+    } else {
+        // A sub-page has the layout of the page it is stored in.
+        let fp = PageRef::with_layout(data, node.layout()).ok_or_else(corrupted)?;
+        let mut db = Db {
+            pad: 0,
+            flags: 0,
+            depth: 1,
+            branch_pages: 0,
+            leaf_pages: 1,
+            overflow_pages: 0,
+            entries: fp.num_keys() as u64,
+            root: fp.pgno(),
+        };
+        if parent_flags & MDB_DUPFIXED != 0 {
+            db.flags = MDB_DUPFIXED as u16;
+            db.pad = u32::from(fp.pad());
+            if parent_flags & MDB_INTEGERDUP != 0 {
+                db.flags |= MDB_INTEGERKEY as u16;
+            }
+        }
+        (db, Some(fp))
+    };
+    x.db = sub_db;
+    x.c.snum = 0;
+    x.c.top = 0;
+    x.c.flags = C_SUB;
+    x.c.subp = false;
+    x.c.walk = Walk::default();
+    if subpage.is_some() {
+        x.c.snum = 1;
+        x.c.flags = C_INITIALIZED | C_SUB;
+        x.c.pg[0] = SUBPAGE;
+        x.c.ki[0] = 0;
+        x.c.subp = true;
+    }
+    x.dbflag = SUB_DBFLAG;
+    // `#if UINT_MAX < SIZE_MAX`: 8-byte integer duplicates.
+    if x.cmp.is_int() && x.db.pad == 8 {
+        x.cmp = Comparator::Clong;
+    }
+    Ok(subpage)
+}
+
 /// `mdb_page_search` and `mdb_page_search_root` (mdb.c line 5630) on the
 /// stack of the unpositioned write cursor `w` itself, see
 /// [`RwTxn::seeks_in_place`].
@@ -869,7 +924,7 @@ fn descend<'t>(
 /// for its checks.
 ///
 /// Returns `None` for a node with duplicates. The caller reads its key
-/// after it has set up the sub-cursor ([`RwTxn::enter_dups`]), as those
+/// after it has set up the sub-cursor ([`init_sub`]), as those
 /// functions do.
 fn read_item<'t>(
     core: &'t TxnCore<'_>,
@@ -1542,14 +1597,14 @@ impl<'env> RwTxn<'env> {
         }
     }
 
-    /// The duplicates branch of `cursor_set` and `cursor_last`, for a main
-    /// cursor `mc` that was positioned in place on a node with duplicates.
-    /// Returns the key of the node.
+    /// The duplicates branch of `cursor_last`, for a main cursor `mc` that
+    /// was positioned in place on a node with duplicates. Returns the key
+    /// of the node. [`RwTxn::seek_key`] does the same for the first
+    /// duplicate.
     ///
     /// It points the sub-cursor at the duplicates
-    /// ([`RwTxn::xcursor_init1`]). Then it puts the sub-cursor on the
-    /// first of them, or with `last` on the last. It uses the
-    /// `cursor_first` or `cursor_last` of the read path for that, on the
+    /// ([`RwTxn::xcursor_init1`]). Then it puts the sub-cursor on the last
+    /// of them. It uses the `cursor_last` of the read path for that, on the
     /// sub-cursor alone.
     ///
     /// The sub-cursor and its record end up as through [`RwTxn::read_op`]
@@ -1565,7 +1620,7 @@ impl<'env> RwTxn<'env> {
     /// `MDB_NOTFOUND`. `mdb_put` takes that for a missing key and inserts
     /// the key a second time. C does the same, in `_mdb_cursor_put` after
     /// `mdb_cursor_set`. In place, the put fails and changes nothing.
-    fn enter_dups(&mut self, mc: CRef, last: bool) -> Result<&[u8]> {
+    fn enter_last_dup(&mut self, mc: CRef) -> Result<&[u8]> {
         if self.w.cursors.slots[mc.slot].x.is_none() {
             // A node with duplicates in a tree without them.
             return Err(corrupted());
@@ -1578,31 +1633,9 @@ impl<'env> RwTxn<'env> {
         if !x.c.subp && x.db.root == P_INVALID {
             return Err(corrupted());
         }
-        if x.c.subp && !last {
-            // `cursor_first` on a sub-page. `xcursor_init1` left the
-            // sub-cursor initialised on its first item, so it does not
-            // move. Only `read_position` reads the item, for its checks.
-            // A sub-cursor reads no data.
-            let ksize = x.db.pad as usize;
-            let sp = self.page_of(CRef::sub(mc.slot), 0)?;
-            let item = if !sp.is_leaf() {
-                None
-            } else if sp.is_leaf2() {
-                sp.leaf2_key(0, ksize)
-            } else {
-                sp.node(0).filter(|n| !n.is_dupdata()).and_then(|n| n.key())
-            };
-            item.ok_or_else(corrupted)?;
-        } else {
-            self.read_op(CRef::sub(mc.slot), |txn, x, _| {
-                let dup = if last {
-                    cursor_last(txn, x, None)
-                } else {
-                    cursor_first(txn, x, None)
-                };
-                dup.map(|_| ())
-            })?;
-        }
+        self.read_op(CRef::sub(mc.slot), |txn, x, _| {
+            cursor_last(txn, x, None).map(|_| ())
+        })?;
         let leaf = self.top_page(mc)?;
         leaf.node(self.cur(mc).ki_top())
             .and_then(|n| n.key())
@@ -1645,9 +1678,39 @@ impl<'env> RwTxn<'env> {
         }
         // set1: the descent left C_INITIALIZED set and C_EOF clear. Read
         // the item as `cursor_set` does, for its checks.
-        if read_item(core, mp, w.ki_top(), ksize)?.is_none() {
-            self.enter_dups(mc, false)?;
+        let ki = w.ki_top();
+        if read_item(core, mp, ki, ksize)?.is_some() {
+            return Ok(true);
         }
+        // The node has duplicates. Go to the first one.
+        let node = mp.node(ki).ok_or_else(corrupted)?;
+        let x = self.w.cursors.slots[mc.slot].x.as_mut();
+        // `None` is a node with duplicates in a tree without them.
+        let x = x.ok_or_else(corrupted)?;
+        if let Some(sp) = init_sub(node, u32::from(db.flags), x)? {
+            // `init_sub` left the sub-cursor initialised on the first item,
+            // so it does not move. The item is only read for the checks of
+            // `read_position`. A sub-cursor reads no data.
+            let item = if !sp.is_leaf() {
+                None
+            } else if sp.is_leaf2() {
+                sp.leaf2_key(0, x.db.pad as usize)
+            } else {
+                sp.node(0).filter(|n| !n.is_dupdata()).and_then(|n| n.key())
+            };
+            item.and(node.key()).ok_or_else(corrupted)?;
+            return Ok(true);
+        } else {
+            if x.db.root == P_INVALID {
+                return Err(corrupted());
+            }
+            self.read_op(CRef::sub(mc.slot), |txn, x, _| {
+                cursor_first(txn, x, None).map(|_| ())
+            })?;
+        }
+        // `cursor_set` reads the key last.
+        let leaf = self.top_page(mc)?;
+        leaf.node(ki).and_then(|n| n.key()).ok_or_else(corrupted)?;
         Ok(true)
     }
 
@@ -1690,7 +1753,7 @@ impl<'env> RwTxn<'env> {
         w.flags |= C_INITIALIZED | C_EOF;
         match read_item(core, mp, w.ki_top(), db.pad as usize)? {
             Some(last) => Ok(f(Some(last))),
-            None => Ok(f(Some(self.enter_dups(mc, true)?))),
+            None => Ok(f(Some(self.enter_last_dup(mc)?))),
         }
     }
 
@@ -1987,63 +2050,23 @@ impl<'env> RwTxn<'env> {
     /// `mdb_xcursor_init1` (mdb.c line 7735) for the write path: points
     /// the sub-cursor of main cursor `mc` at the duplicates in its current
     /// node.
-    pub(crate) fn xcursor_init1(&mut self, mc: CRef) -> Result<()> {
+    ///
+    /// Returns the flags of the node.
+    pub(crate) fn xcursor_init1(&mut self, mc: CRef) -> Result<u16> {
         let parent_flags = u32::from(self.db_of(mc).flags);
-        let (sub_db, subpage) = {
-            let leaf = self.top_page(mc)?;
-            let node = leaf.node(self.cur(mc).ki_top()).ok_or_else(corrupted)?;
-            let data = node.inline_data().ok_or_else(corrupted)?;
-            if node.is_subdata() {
-                (Db::read(data).ok_or_else(corrupted)?, false)
-            } else {
-                // A sub-page has the layout of the page it is stored in.
-                let fp = PageRef::with_layout(data, node.layout()).ok_or_else(corrupted)?;
-                let mut db = Db {
-                    pad: 0,
-                    flags: 0,
-                    depth: 1,
-                    branch_pages: 0,
-                    leaf_pages: 1,
-                    overflow_pages: 0,
-                    entries: fp.num_keys() as u64,
-                    root: fp.pgno(),
-                };
-                if parent_flags & MDB_DUPFIXED != 0 {
-                    db.flags = MDB_DUPFIXED as u16;
-                    db.pad = u32::from(fp.pad());
-                    if parent_flags & MDB_INTEGERDUP != 0 {
-                        db.flags |= MDB_INTEGERKEY as u16;
-                    }
-                }
-                (db, true)
-            }
-        };
-        let slot = mc.slot;
+        let w = self.w.cursors.cur(mc);
+        let (ki, level) = (w.ki_top(), w.top);
+        // The main cursor of a slot is never on a sub-page.
+        let leaf = self.core.page_by_slot(w.pg[level], w.pg_slot[level])?;
+        let node = leaf.node(ki).ok_or_else(corrupted)?;
         let x = self
             .w
             .cursors
-            .slot_mut(slot)
+            .slot_mut(mc.slot)
             .and_then(|s| s.x.as_mut())
             .ok_or_else(corrupted)?;
-        x.db = sub_db;
-        x.c.snum = 0;
-        x.c.top = 0;
-        x.c.flags = C_SUB;
-        x.c.subp = false;
-        x.c.walk = Walk::default();
-        if subpage {
-            x.c.snum = 1;
-            x.c.flags = C_INITIALIZED | C_SUB;
-            x.c.pg[0] = SUBPAGE;
-            x.c.ki[0] = 0;
-            x.c.subp = true;
-        }
-        x.dbflag = SUB_DBFLAG;
-        // `#if UINT_MAX < SIZE_MAX`: 8-byte integer duplicates.
-        if x.cmp.is_int() && x.db.pad == 8 {
-            x.cmp = Comparator::Clong;
-        }
-        Ok(())
+        init_sub(node, parent_flags, x)?;
+        Ok(node.flags())
     }
 
     /// Reads the record of the duplicates of the node at main cursor `mc`

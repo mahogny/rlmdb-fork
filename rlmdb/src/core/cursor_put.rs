@@ -1419,6 +1419,7 @@ impl<'env> RwTxn<'env> {
         let l = self.layout();
         let w = self.cur(mc);
         let (ki, is_sub) = (w.ki_top(), w.is_sub());
+        let leaf2_ksize = self.db_of(mc).pad as usize;
         // The page is looked up once. A node that fits it goes in through
         // this reference.
         let page = self.top_page_mut(mc)?;
@@ -1448,10 +1449,15 @@ impl<'env> RwTxn<'env> {
             return self.page_split(mc, key, Some(rdata), P_INVALID, nflags);
         }
         // There is room already in this leaf page.
-        let inline = !is_leaf2
-            && nflags & u32::from(F_BIGDATA) == 0
+        let inline = nflags & u32::from(F_BIGDATA) == 0
             && !overflows_node(l, nodemax, key.len(), rdata.size);
-        if !inline {
+        if is_leaf2 {
+            if key.len() != leaf2_ksize {
+                self.w.flags |= TXN_ERROR;
+                return Err(MdbError::BadValSize.into());
+            }
+            page_ops::insert_leaf2(l, page, ki, key, leaf2_ksize).ok_or(MdbError::PageFull)?;
+        } else if !inline {
             self.node_add(mc, ki, key, Some(rdata), 0, nflags)?;
         } else if !add_inline_node(l, page, room, ki, key, rdata, nflags)? {
             return self.page_full();
@@ -1509,17 +1515,16 @@ impl<'env> RwTxn<'env> {
         _insert_key: bool,
     ) -> Result<(Result<()>, bool)> {
         let mx = CRef::sub(mc.slot);
-        let leaf_flags = {
-            let p = self.top_page(mc)?;
-            p.node(self.cur(mc).ki_top()).ok_or_else(corrupted)?.flags()
-        };
+        let leaf_flags;
         let mut xflags = if flags & (MDB_CURRENT | MDB_APPENDDUP) == MDB_CURRENT {
             // The sub-cursor keeps its position. Make sure its record is
             // this key's (KNOWN_C_BUGS.md row 14).
             self.refresh_xdb(mc)?;
+            let p = self.top_page(mc)?;
+            leaf_flags = p.node(self.cur(mc).ki_top()).ok_or_else(corrupted)?.flags();
             MDB_CURRENT | MDB_NOSPILL
         } else {
-            self.xcursor_init1(mc)?;
+            leaf_flags = self.xcursor_init1(mc)?;
             if flags & MDB_NODUPDATA != 0 {
                 MDB_NOOVERWRITE | MDB_NOSPILL
             } else {
