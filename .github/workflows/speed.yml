@@ -1,0 +1,30 @@
+name: speed
+on:
+  push:
+    branches: [speed-measure]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          lscpu | grep -E 'Model name|^CPU\(s\)|MHz'
+          cargo build --release --locked -p lmdb09-stub
+          git fetch -q --depth 1 origin harden-2027-01
+          git worktree add -q ../old FETCH_HEAD
+          (cd ../old && cargo build --release --locked -p lmdb09-stub)
+          cd speed-ci
+          L=../tests/lmdb-c/0.9
+          cc -O2 -w -I$L mb.c $L/mdb.c $L/midl.c -o c -lpthread
+          cc -O2 -w -I$L mb.c ../../old/target/release/liblmdb09.a -o r0 -lpthread -ldl -lm
+          cc -O2 -w -I$L mb.c ../target/release/liblmdb09.a -o r1 -lpthread -ldl -lm
+          for i in 1 2; do python3 mb.py 5 4 all c=./c old=./r0 new=./r1; done
+      - run: cargo run --release --locked -p rlmdb-bench -- --rounds 2 --reps 3
