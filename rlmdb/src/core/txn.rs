@@ -928,25 +928,31 @@ impl<'env> RoTxn<'env> {
             ReaderSlot::Shared { lock, index } if env.reads_prev_shared() => {
                 take_previous(env, map, lock, *index, writer_held, copy_meta)?
             }
-            ReaderSlot::Shared { lock, index } => loop {
-                // Take the snapshot that `mti_txnid` names, also while it
-                // is 0. C's read-only handles take the newest meta page
-                // instead while it is 0. That page can be the one of the
-                // first commit, which may be written but not yet published,
-                // or may have failed. Writers build on `mti_txnid`
-                // (`KNOWN_C_BUGS.md` row 45).
-                let txnid = lock.publish_current_txnid(*index, || env.current_txnid(lock));
-                env.wait_map_unlocked();
-                let copy = copy_meta(env, map, (txnid & 1) as usize);
-                let Some(meta) = torn.check(copy, || env.current_txnid(lock) != txnid)? else {
-                    continue;
-                };
-                // If no commit happened while we copied the meta page, no
-                // writer can have been rewriting it (see module docs).
-                if env.current_txnid(lock) == txnid {
-                    break (txnid, meta);
+            ReaderSlot::Shared { lock, index } => {
+                let word = lock.txnid_word();
+                loop {
+                    // Take the snapshot that `mti_txnid` names, also while it
+                    // is 0. C's read-only handles take the newest meta page
+                    // instead while it is 0. That page can be the one of the
+                    // first commit, which may be written but not yet published,
+                    // or may have failed. Writers build on `mti_txnid`
+                    // (`KNOWN_C_BUGS.md` row 45).
+                    let txnid = lock.publish_current_txnid(*index, || env.current_txnid_in(word));
+                    env.wait_map_unlocked();
+                    let copy = copy_meta(env, map, (txnid & 1) as usize);
+                    let Ok(meta) = &copy else {
+                        torn.check(copy, || env.current_txnid_in(word) != txnid)?;
+                        continue;
+                    };
+                    // If no commit happened while we copied the meta page, no
+                    // writer can have been rewriting it (see module docs).
+                    if env.current_txnid_in(word) == txnid {
+                        // The copy is used where it lies. A read transaction
+                        // starts often, and the copy is large.
+                        return self.core.set_snapshot(txnid, meta);
+                    }
                 }
-            },
+            }
             ReaderSlot::Local { shared, slot } => loop {
                 // No lock file: the same protocol. The txnid is the one
                 // that the writers of the file in this process set where

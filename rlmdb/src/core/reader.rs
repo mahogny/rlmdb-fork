@@ -645,7 +645,14 @@ impl LockRegion {
 
     /// `mti_txnid`: the last committed transaction.
     pub(crate) fn txnid(&self) -> u64 {
-        self.map.load_u64(self.layout.txnid)
+        self.txnid_word().load(Ordering::SeqCst)
+    }
+
+    /// The word that [`LockRegion::txnid`] reads, for a caller that reads it
+    /// several times. Every access must be `SeqCst`.
+    #[inline]
+    pub(crate) fn txnid_word(&self) -> &AtomicU64 {
+        self.map.atomic_u64(self.layout.txnid)
     }
 
     /// Sets `mti_txnid`. Writers do this after a commit, and so does the
@@ -833,6 +840,7 @@ impl LockRegion {
     /// `true` if slot `i` is still ours and idle, that is,
     /// `mr_pid == me_pid` and `mr_txnid == !0`. `mdb_txn_renew0` returns
     /// `MDB_BAD_RSLOT` otherwise.
+    #[inline]
     pub(crate) fn slot_is_idle_and_ours(&self, i: usize) -> bool {
         self.slot_pid(i) == self.pid && self.slot_txnid(i) == !0
     }
@@ -844,9 +852,12 @@ impl LockRegion {
     /// `current` is `Environment::current_txnid`, which is `mti_txnid` in
     /// almost every case.
     pub(crate) fn publish_current_txnid(&self, i: usize, current: impl Fn() -> u64) -> u64 {
+        let slot = self
+            .map
+            .atomic_u64(self.layout.reader_offset(i) + READER_TXNID);
         loop {
             let t = current();
-            self.set_slot_txnid(i, t);
+            slot.store(t, Ordering::SeqCst);
             if current() == t {
                 return t;
             }
