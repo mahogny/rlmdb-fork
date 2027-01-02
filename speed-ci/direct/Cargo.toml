@@ -1,0 +1,10 @@
+[package]
+name = "direct"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+rlmdb = { path = "../../rlmdb" }
+[profile.release]
+lto = "thin"
+codegen-units = 1
+[workspace]

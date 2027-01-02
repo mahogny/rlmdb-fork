@@ -26,4 +26,5 @@ jobs:
           cc -O2 -w -I$L mb.c $L/mdb.c $L/midl.c -o c -lpthread
           cc -O2 -w -I$L mb.c ../../old/target/release/liblmdb09.a -o r0 -lpthread -ldl -lm
           cc -O2 -w -I$L mb.c ../target/release/liblmdb09.a -o r1 -lpthread -ldl -lm
-          for i in 1 2; do python3 mb.py 5 4 all c=./c old=./r0 new=./r1; done
+          (cd direct && cargo build --release)
+          for i in 1 2; do for m in append sorted_put rand_put dup_put dupfix_append get next next_dup; do python3 mb.py 5 4 $m c=./c capi=./r1 rust=direct/target/release/direct | tail -1; done; done

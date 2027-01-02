@@ -780,7 +780,7 @@ pub(crate) fn write_back(arena: &mut Arena, c: CRef, mc: &Cursor<'_>, mx: Option
 /// duplicates in `node`. `parent_flags` are the flags of the database.
 /// Returns the sub-page, or `None` if the duplicates are in a sub-DB.
 #[inline]
-pub(crate) fn init_sub<'t>(
+fn init_sub<'t>(
     node: NodeRef<'t>,
     parent_flags: u32,
     x: &mut XState,
@@ -1377,22 +1377,6 @@ impl<'env> RwTxn<'env> {
             .at_mut(slot, pgno)
             .ok_or_else(corrupted)?;
         Ok(&mut buf[..ps])
-    }
-
-    /// The leaf that main cursor `mc` is on, for writing, together with the
-    /// sub-cursor of `mc`.
-    pub(crate) fn leaf_mut_and_sub(&mut self, mc: CRef) -> Result<(&mut [u8], &mut XState)> {
-        let ps = self.psize();
-        let s = self.w.cursors.slot_mut(mc.slot).ok_or_else(corrupted)?;
-        let w = &mut s.main;
-        let pgno = w.pg[w.top];
-        let dirty = &mut self.core.writes.dirty;
-        let slot = dirty
-            .resolve(w.pg_slot[w.top], pgno)
-            .ok_or_else(corrupted)?;
-        w.pg_slot[w.top] = slot;
-        let page = dirty.at_mut(slot, pgno).ok_or_else(corrupted)?;
-        Ok((&mut page[..ps], s.x.as_mut().ok_or_else(corrupted)?))
     }
 
     /// The top page of `c`, for writing.
