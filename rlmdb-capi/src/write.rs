@@ -140,46 +140,46 @@ fn user_dbi_exists(txn: &MDB_txn, dbi: MDB_dbi) -> bool {
 /// many values are smaller.
 const SMALL_INPUT: usize = 64;
 
-/// A key or data copied out of the caller's memory. See "Copies of keys and
-/// data" in the module documentation.
+/// The memory for a key or data copied out of the caller's memory. See
+/// "Copies of keys and data" in the module documentation.
 ///
 /// Every put makes two of these, so a small input is copied to the stack.
 /// The buffer there is small too, because it is cleared first.
+///
+/// The memory is made first and filled where it is. A function that returned
+/// a filled one would copy the whole buffer once more.
 pub(crate) struct InputCopy {
     buf: [u8; SMALL_INPUT],
-    /// The length of the copy in `buf`, or `usize::MAX` if it is not there.
-    len: usize,
     /// The copy of an input longer than `buf`.
-    long: Option<Box<[u8]>>,
+    long: Box<[u8]>,
 }
 
 impl InputCopy {
-    /// Copies `input` if it is at most `limit` bytes long.
+    /// Memory without a copy.
     #[inline]
-    pub(crate) fn new(input: &[u8], limit: usize) -> InputCopy {
-        let mut copy = InputCopy {
+    pub(crate) fn empty() -> InputCopy {
+        InputCopy {
             buf: [0; SMALL_INPUT],
-            len: usize::MAX,
-            long: None,
-        };
-        if input.len() <= limit {
-            if let Some(dst) = copy.buf.get_mut(..input.len()) {
-                dst.copy_from_slice(input);
-                copy.len = input.len();
-            } else {
-                copy.long = Some(input.into());
-            }
+            long: Box::default(),
         }
-        copy
     }
 
-    /// Returns the input to pass on. That is the copy, or `original` if the
-    /// input was too long to copy.
+    /// Copies `input` if it is at most `limit` bytes long. Returns the input
+    /// to pass on. That is the copy, or `input` if it was too long to copy.
     #[inline]
-    pub(crate) fn get<'a>(&'a self, original: &'a [u8]) -> &'a [u8] {
-        match self.buf.get(..self.len) {
-            Some(copy) => copy,
-            None => self.long.as_deref().unwrap_or(original),
+    pub(crate) fn fill<'a>(&'a mut self, input: &'a [u8], limit: usize) -> &'a [u8] {
+        if input.len() > limit {
+            return input;
+        }
+        match self.buf.get_mut(..input.len()) {
+            Some(copy) => {
+                copy.copy_from_slice(input);
+                copy
+            }
+            None => {
+                self.long = input.into();
+                &self.long
+            }
         }
     }
 }
@@ -358,8 +358,8 @@ pub unsafe extern "C" fn mdb_put(
         (Ok(k), v) => (k, v),
         (Err(code), _) => return prepared_put_error(t, dbi, flags).unwrap_or(code),
     };
-    let key_copy = InputCopy::new(key_in, limits.key);
-    let k = key_copy.get(key_in);
+    let mut key_copy = InputCopy::empty();
+    let k = key_copy.fill(key_in, limits.key);
     let db = Dbi::from_raw(dbi);
     let wflags = WriteFlags::from_bits_retain(flags);
     let result = t.with_write(|w| {
@@ -372,8 +372,9 @@ pub unsafe extern "C" fn mdb_put(
         }
         // SAFETY: data points to a valid value (lmdb.h).
         let d = unsafe { put_data_input(data) }?;
-        let d_copy = InputCopy::new(d, limits.data);
-        let result = w.put(db, k, d_copy.get(d), wflags);
+        let mut d_copy = InputCopy::empty();
+        let d = d_copy.fill(d, limits.data);
+        let result = w.put(db, k, d, wflags);
         // SAFETY: data is writable (lmdb.h).
         unsafe { put_result(w, db, k, flags, data, result) }
     });
@@ -439,7 +440,8 @@ pub unsafe extern "C" fn mdb_del(
         Err(code) => return code,
     };
     let limits = CopyLimits::of(t.env());
-    let key_copy = InputCopy::new(key_in, limits.key);
+    let mut key_copy = InputCopy::empty();
+    let k = key_copy.fill(key_in, limits.key);
     let db = Dbi::from_raw(dbi);
     code(t.with_write(|w| {
         // Without MDB_DUPSORT, C drops `data` unread, after its handle and
@@ -453,9 +455,9 @@ pub unsafe extern "C" fn mdb_del(
         } else {
             None
         };
-        let data_copy = data_in.map(|d| InputCopy::new(d, limits.data));
-        let data = data_in.zip(data_copy.as_ref()).map(|(d, c)| c.get(d));
-        match w.del(db, key_copy.get(key_in), data) {
+        let mut data_copy = InputCopy::empty();
+        let data = data_in.map(|d| data_copy.fill(d, limits.data));
+        match w.del(db, k, data) {
             Ok(true) => Ok(()),
             Ok(false) => Err(MdbError::NotFound.to_err_code()),
             Err(e) => Err(e.to_err_code()),
@@ -521,8 +523,8 @@ pub unsafe extern "C" fn mdb_cursor_put(
         (Ok(k), v) => (k, v),
         (Err(code), _) => return code,
     };
-    let key_copy = InputCopy::new(key_in, limits.key);
-    let k = key_copy.get(key_in);
+    let mut key_copy = InputCopy::empty();
+    let k = key_copy.fill(key_in, limits.key);
     let wflags = WriteFlags::from_bits_retain(flags);
     code(c.with_cursor(
         |_| Err(libc::EACCES),
@@ -586,8 +588,9 @@ pub unsafe extern "C" fn mdb_cursor_put(
             }
             // SAFETY: data points to a valid value (lmdb.h).
             let d = unsafe { put_data_input(data) }?;
-            let d_copy = InputCopy::new(d, limits.data);
-            let result = w.cursor_put(id, k, d_copy.get(d), wflags);
+            let mut d_copy = InputCopy::empty();
+            let d = d_copy.fill(d, limits.data);
+            let result = w.cursor_put(id, k, d, wflags);
             // SAFETY: data is writable (lmdb.h).
             unsafe { put_result(w, db, k, flags, data, result) }
         },

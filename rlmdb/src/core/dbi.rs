@@ -759,16 +759,16 @@ impl TxnDb {
 /// Every other slot is looked at lazily.
 pub(crate) fn init_txn_dbs(registry: &DbiRegistry, dbs: &mut Vec<TxnDb>, core_dbs: &[Db; 2]) {
     dbs.clear();
-    for i in 0..CORE_DBS as usize {
+    for (i, &db) in core_dbs.iter().enumerate() {
         // Nobody can give the free DB another order, so only the main DB is
         // looked up.
         let plain = i == FREE_DBI as usize || registry.view(i).is_some();
         let (key_cmp, dup_cmp) = match plain {
-            true => DbiRegistry::comparators(&DbiSlot::default(), i, core_dbs[i].flags),
-            false => DbiRegistry::comparators(&registry.read()[i], i, core_dbs[i].flags),
+            true => DbiRegistry::comparators(&DbiSlot::default(), i, db.flags),
+            false => DbiRegistry::comparators(&registry.read()[i], i, db.flags),
         };
         dbs.push(TxnDb {
-            db: core_dbs[i],
+            db,
             state: if i == FREE_DBI as usize {
                 DB_VALID
             } else {
