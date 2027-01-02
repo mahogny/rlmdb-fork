@@ -978,7 +978,10 @@ impl Environment {
         if !map.read_volatile(off, &mut buf) {
             return Err(MdbError::Corrupted.into());
         }
-        std::sync::atomic::fence(Ordering::SeqCst);
+        // The caller reads the txnid again after this, to see whether a
+        // commit may have changed the page meanwhile. The reads above must
+        // come before that one. An `Acquire` fence orders them so.
+        std::sync::atomic::fence(Ordering::Acquire);
         let meta = Meta::read(&buf).ok_or(MdbError::Corrupted)?;
         meta.validate_with_layout(self.layout)
             .map_err(|_| MdbError::Corrupted)?;

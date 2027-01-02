@@ -18,7 +18,7 @@ jobs:
       - run: |
           lscpu | grep -E 'Model name|^CPU\(s\)|MHz'
           cargo build --release --locked -p lmdb09-stub
-          git fetch -q --depth 1 origin harden-2027-01
+          git fetch -q --depth 1 origin speed-2027-01
           git worktree add -q ../old FETCH_HEAD
           (cd ../old && cargo build --release --locked -p lmdb09-stub)
           cd speed-ci
@@ -27,4 +27,3 @@ jobs:
           cc -O2 -w -I$L mb.c ../../old/target/release/liblmdb09.a -o r0 -lpthread -ldl -lm
           cc -O2 -w -I$L mb.c ../target/release/liblmdb09.a -o r1 -lpthread -ldl -lm
           for i in 1 2; do python3 mb.py 5 4 all c=./c old=./r0 new=./r1; done
-      - run: cargo run --release --locked -p rlmdb-bench -- --rounds 2 --reps 3

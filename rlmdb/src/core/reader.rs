@@ -855,12 +855,23 @@ impl LockRegion {
 
     /// Marks slot `i` as owned but not in a transaction (`mdb_txn_reset`).
     pub(crate) fn reset_slot(&self, i: usize) {
-        self.set_slot_txnid(i, !0);
+        self.unpin_slot(i);
+    }
+
+    /// Stores in slot `i` that it pins no snapshot.
+    ///
+    /// The store is a `Release` store. So a writer that sees it may reuse the
+    /// pages of the snapshot, because all our reads of them are done. A
+    /// writer that does not see it yet keeps the pages, which is safe too.
+    /// C uses a plain store.
+    fn unpin_slot(&self, i: usize) {
+        self.map
+            .store_u64_release(self.layout.reader_offset(i) + READER_TXNID, !0)
     }
 
     /// Releases slot `i` (`mdb_txn_end` with `MDB_END_SLOT`).
     pub(crate) fn release_slot(&self, i: usize) {
-        self.set_slot_txnid(i, !0);
+        self.unpin_slot(i);
         if !self.kept.as_ref().is_some_and(|k| k.put(i)) {
             self.set_slot_pid(i, 0);
         }
@@ -1253,9 +1264,10 @@ impl LocalSlot {
         fence(Ordering::SeqCst);
     }
 
-    /// Unpins the snapshot but keeps the entry (`mdb_txn_reset`).
+    /// Unpins the snapshot but keeps the entry (`mdb_txn_reset`). For the
+    /// order of the store see [`LockRegion::unpin_slot`].
     pub(crate) fn reset(&self) {
-        self.0.txnid.store(IDLE, Ordering::SeqCst);
+        self.0.txnid.store(IDLE, Ordering::Release);
     }
 }
 
@@ -1263,7 +1275,7 @@ impl Drop for LocalSlot {
     /// Unpins the snapshot and releases the entry (`mdb_txn_end` with
     /// `MDB_END_SLOT`).
     fn drop(&mut self) {
-        self.0.txnid.store(IDLE, Ordering::SeqCst);
+        self.0.txnid.store(IDLE, Ordering::Release);
         self.0.release();
     }
 }
