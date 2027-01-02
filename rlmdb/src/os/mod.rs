@@ -111,6 +111,23 @@ fn word_steps(addr: usize, len: usize) -> impl Iterator<Item = (usize, usize)> {
 ///
 /// `src` must point to `out.len()` bytes that are mapped and readable.
 unsafe fn copy_from_shared(src: *const u8, out: &mut [u8]) {
+    // Every read transaction copies a meta page, which is aligned. Whole words
+    // have a loop of their own, because it is much faster.
+    let (mut src, mut out) = (src, out);
+    if src as usize % WORD == 0 {
+        let whole = out.len() / WORD * WORD;
+        let (words, rest) = out.split_at_mut(whole);
+        for (i, to) in words.chunks_exact_mut(WORD).enumerate() {
+            // SAFETY: the word ends within out.len() bytes of `src`, and the
+            // caller vouches for that many. `src` is aligned for a word.
+            let word = unsafe { src.cast::<u64>().add(i).read_volatile() };
+            to.copy_from_slice(&word.to_ne_bytes());
+        }
+        // SAFETY: whole <= out.len(), so this is within the same bytes or at
+        // their end.
+        src = unsafe { src.add(whole) };
+        out = rest;
+    }
     for (at, n) in word_steps(src as usize, out.len()) {
         // SAFETY: at + n <= out.len(), and the caller vouches for that many
         // bytes at `src`. A step of a word starts at an aligned address.

@@ -134,12 +134,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use crate::cmp::CmpFn;
 use crate::consts::*;
-use crate::core::dbi::{Dbi, DbiRegistry};
+use crate::core::dbi::{Dbi, DbiRegistry, TxnDb};
 use crate::core::freelist::next_txnid_key;
 use crate::core::reader::{DataFile, LockRegion, ReaderInfo, ReaderTable};
 use crate::core::registry::{LocalShared, Registration, NO_OWNER};
 use crate::core::rollback::holds_snapshot;
-use crate::core::spread::{MapCell, MapGuard, MapShare};
+use crate::core::spread::{MapCell, MapGuard, MapShare, Spares};
 use crate::core::txn::{RoTxn, Transaction};
 use crate::core::txn_rw::{RwTxn, SpareTxn};
 use crate::core::{Info, Stat};
@@ -431,6 +431,9 @@ pub struct Environment {
     /// current when they began, so [`Environment::set_map_size`] can install
     /// a new map without invalidating slices held by live transactions.
     map: MapCell,
+    /// The tables of database records of ended read transactions, for the
+    /// next ones.
+    pub(crate) spare_dbs: Spares<Vec<TxnDb>>,
     meta_file: Option<File>,
     data_file: File,
     /// The lock file's reader table, or without a lock file the in-memory
@@ -915,6 +918,7 @@ impl Environment {
         registration.release_path();
         let env = Environment {
             map: MapCell::new(map),
+            spare_dbs: Spares::new(),
             meta_file,
             data_file,
             readers,
@@ -963,9 +967,15 @@ impl Environment {
     /// copy. Other processes may be rewriting it. The caller decides
     /// whether the copy is consistent, see the begin of `RoTxn`.
     pub(crate) fn read_meta(&self, i: usize) -> Result<Meta> {
+        self.map.with(|map| self.read_meta_in(map, i))
+    }
+
+    /// [`Environment::read_meta`] through `map`, a map of the data file that
+    /// the caller has.
+    pub(crate) fn read_meta_in(&self, map: &DataMap, i: usize) -> Result<Meta> {
         let mut buf = [0u8; META_SIZE];
         let off = i * self.page_size + self.layout.meta_offset();
-        if !self.map.with(|map| map.read_volatile(off, &mut buf)) {
+        if !map.read_volatile(off, &mut buf) {
             return Err(MdbError::Corrupted.into());
         }
         std::sync::atomic::fence(Ordering::SeqCst);
@@ -1356,12 +1366,20 @@ impl Environment {
     ///
     /// * No transaction of this handle begins or renews, because each
     ///   takes a share of the map first.
-    /// * No meta page is read through the map. [`Environment::read_meta`]
-    ///   and everything built on it wait.
+    /// * [`Environment::read_meta`] and everything built on it wait.
+    /// * A transaction that publishes its snapshot now waits before it reads
+    ///   the meta page ([`Environment::wait_map_unlocked`]).
     ///
     /// The holder must not call those itself.
     pub(crate) fn lock_map(&self) -> MapGuard<'_> {
         self.map.lock()
+    }
+
+    /// Waits while [`Environment::lock_map`] is in effect. See
+    /// [`MapCell::wait_unlocked`] for what the caller does before.
+    #[inline]
+    pub(crate) fn wait_map_unlocked(&self) {
+        self.map.wait_unlocked();
     }
 
     // --- public API -------------------------------------------------------

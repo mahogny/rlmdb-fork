@@ -1263,22 +1263,34 @@ impl<'env> RwTxn<'env> {
             let (leaf, idx) = (m.pg[m.top], usize::from(m.ki[m.top]));
             let slot = self
                 .core
+                .writes
                 .dirty
                 .resolve(m.pg_slot[m.top], leaf)
                 .ok_or_else(corrupted)?;
             m.pg_slot[m.top] = slot;
-            let buf = self.core.dirty.at_mut(slot, leaf).ok_or_else(corrupted)?;
+            let buf = self
+                .core
+                .writes
+                .dirty
+                .at_mut(slot, leaf)
+                .ok_or_else(corrupted)?;
             let range = page_ops::node_data_range(l, &buf[..ps], idx).ok_or_else(corrupted)?;
             return Ok(&mut buf[range]);
         }
         let pgno = w.pg[level];
         let slot = self
             .core
+            .writes
             .dirty
             .resolve(w.pg_slot[level], pgno)
             .ok_or_else(corrupted)?;
         self.cur_mut(c).pg_slot[level] = slot;
-        let buf = self.core.dirty.at_mut(slot, pgno).ok_or_else(corrupted)?;
+        let buf = self
+            .core
+            .writes
+            .dirty
+            .at_mut(slot, pgno)
+            .ok_or_else(corrupted)?;
         Ok(&mut buf[..ps])
     }
 
@@ -1290,7 +1302,7 @@ impl<'env> RwTxn<'env> {
 
     /// A dirty page by number, for writing (`ps` bytes, or the whole run).
     pub(crate) fn dirty_mut(&mut self, pgno: u64) -> Result<&mut [u8]> {
-        self.core.dirty.get_mut(pgno).ok_or_else(corrupted)
+        self.core.writes.dirty.get_mut(pgno).ok_or_else(corrupted)
     }
 
     // --- read operations on write cursors ----------------------------------------
@@ -1607,7 +1619,7 @@ impl<'env> RwTxn<'env> {
         if level == 0 && w.subp {
             return None;
         }
-        match self.core.dirty.lookup(w.pg_slot[level], w.pg[level]) {
+        match self.core.writes.dirty.lookup(w.pg_slot[level], w.pg[level]) {
             Some((slot, page)) if page_ops::flags(l, page) & P_DIRTY != 0 => {
                 w.pg_slot[level] = slot;
                 None
@@ -1721,13 +1733,14 @@ impl<'env> RwTxn<'env> {
         // Level 2 is the layer of the parent. It cannot be level 1, our
         // own list, because the callers checked.
         let core = &mut self.core;
+        let writes = &mut *core.writes;
         let src = level
             .checked_sub(2)
-            .and_then(|i| core.parents.get(i))
+            .and_then(|i| writes.parents.get(i))
             .and_then(|layer| layer.dirty.get(pgno))
             .ok_or_else(corrupted)?;
-        let buf = core.dirty.alloc_copy(src);
-        core.dirty.insert(pgno, buf).ok_or_else(corrupted)
+        let buf = writes.dirty.alloc_copy(src);
+        writes.dirty.insert(pgno, buf).ok_or_else(corrupted)
     }
 
     /// The tail of `mdb_page_touch` for the new dirty page `dst` in
@@ -1736,7 +1749,12 @@ impl<'env> RwTxn<'env> {
     /// `np->mp_pgno = pgno; np->mp_flags |= P_DIRTY`.
     fn own_copied_page(&mut self, dst: u64, slot: PageSlot) -> Result<()> {
         let l = self.layout();
-        let to = self.core.dirty.at_mut(slot, dst).ok_or_else(corrupted)?;
+        let to = self
+            .core
+            .writes
+            .dirty
+            .at_mut(slot, dst)
+            .ok_or_else(corrupted)?;
         page_ops::set_pgno(to, dst);
         let f = page_ops::flags(l, to);
         page_ops::set_flags(l, to, f | P_DIRTY);
@@ -1773,7 +1791,7 @@ impl<'env> RwTxn<'env> {
             // which `touch_needed` would have found nothing to do.
             let first = {
                 let l = self.layout();
-                let dirty = &self.core.dirty;
+                let dirty = &self.core.writes.dirty;
                 let w = self.w.cursors.cur(mc);
                 let n = snum.min(CURSOR_STACK);
                 (0..n)
@@ -2165,7 +2183,7 @@ mod tests {
             txn.put(db, &key(2 * i), b"spill", WriteFlags::empty())
                 .unwrap();
         }
-        assert!(!txn.core.spilled.is_empty());
+        assert!(!txn.core.writes.spilled.is_empty());
         check_all(&mut txn);
     }
     #[test]
@@ -2248,7 +2266,7 @@ mod tests {
         for i in 0..3000u32 {
             put_dups(&mut txn, db, i, b"s");
         }
-        assert!(!txn.core.spilled.is_empty());
+        assert!(!txn.core.writes.spilled.is_empty());
         check_db(&mut txn, db);
     }
 
@@ -2665,7 +2683,7 @@ mod tests {
             }
             fast += mixed_ops(&mut txn, db, kind, &mut rng, ids, nkeys, 4000, !spill);
             if spill {
-                assert!(!txn.core.spilled.is_empty(), "{format:?} {kind:?}");
+                assert!(!txn.core.writes.spilled.is_empty(), "{format:?} {kind:?}");
             }
             txn.commit().unwrap();
         }

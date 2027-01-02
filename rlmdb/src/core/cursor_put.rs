@@ -1573,8 +1573,8 @@ impl<'env> RwTxn<'env> {
         let (np, slot) = self.page_alloc_with(num, init)?;
         let ps = self.psize();
         let l = self.layout();
-        let page = match self.core.dirty.resolve(slot, np) {
-            Some(slot) => self.core.dirty.at_mut(slot, np),
+        let page = match self.core.writes.dirty.resolve(slot, np) {
+            Some(slot) => self.core.writes.dirty.at_mut(slot, np),
             None => None,
         }
         .ok_or_else(corrupted)?;

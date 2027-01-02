@@ -248,15 +248,21 @@ impl<'env> RwTxn<'env> {
                     PageInit::Copy(src) => (0, src),
                     PageInit::Data(data) => (self.layout().page_hdr, data),
                 };
-                let slot = self.core.dirty.find(pgno).ok_or_else(corrupted)?;
+                let slot = self.core.writes.dirty.find(pgno).ok_or_else(corrupted)?;
                 // With MDB_WRITEMAP the loose page is a page of the map. A
                 // damaged file could make it the page that is copied from.
-                let dst = self.core.dirty.at(slot, pgno).ok_or_else(corrupted)?;
+                let dst = self
+                    .core
+                    .writes
+                    .dirty
+                    .at(slot, pgno)
+                    .ok_or_else(corrupted)?;
                 let (d, s) = (dst.as_ptr_range(), src.as_ptr_range());
                 if d.start < s.end && s.start < d.end {
                     return Err(corrupted());
                 }
                 self.core
+                    .writes
                     .dirty
                     .at_mut(slot, pgno)
                     .and_then(|page| page.get_mut(at..at + src.len()))
@@ -323,11 +329,11 @@ impl<'env> RwTxn<'env> {
         // mdb_page_dirty. With MDB_WRITEMAP the new dirty page is the page
         // in the map. It must not be the page copied from. A damaged free
         // list can name that page, see `page_touch_slow`.
-        let Some(slot) = self.core.dirty.add(pgno, len, new) else {
+        let Some(slot) = self.core.writes.dirty.add(pgno, len, new) else {
             self.w.flags |= TXN_ERROR;
             return Err(MdbError::Corrupted.into());
         };
-        if let Some(page) = self.core.dirty.at_mut(slot, pgno) {
+        if let Some(page) = self.core.writes.dirty.at_mut(slot, pgno) {
             crate::core::page_ops::set_pgno(page, pgno);
         }
         self.w.dirty_room -= 1;
@@ -450,7 +456,8 @@ impl<'env> RwTxn<'env> {
     /// transaction, and is not a free DB page, it is kept for reuse in
     /// this transaction. Otherwise it goes on the free list.
     pub(crate) fn page_loose(&mut self, mc: CRef, pgno: u64) -> Result<()> {
-        let dirty = self.core.dirty.contains(pgno) && self.core.page(pgno)?.flags() & P_DIRTY != 0;
+        let dirty =
+            self.core.writes.dirty.contains(pgno) && self.core.page(pgno)?.flags() & P_DIRTY != 0;
         if dirty && self.cur(mc).dbi != FREE_DBI as usize {
             self.w.loose.push(pgno);
             let l = self.layout();
@@ -529,14 +536,14 @@ impl<'env> RwTxn<'env> {
     pub(crate) fn ovpage_free(&mut self, mc: CRef, pgno: u64) -> Result<()> {
         let ovpages = self.overflow_run_pages(pgno)?;
         let dirty = self.core.page(pgno)?.flags() & P_DIRTY != 0;
-        let spilled = !dirty && self.core.spilled.contains(&pgno);
+        let spilled = !dirty && self.core.writes.spilled.contains(&pgno);
         if self.w.pghead.is_some() && !self.has_parent() && (dirty || spilled) {
             if spilled {
                 // This page is no longer spilled.
-                self.core.spilled.remove(&pgno);
+                self.core.writes.spilled.remove(&pgno);
             } else {
                 // Remove from dirty list.
-                if !self.core.dirty.remove(pgno) {
+                if !self.core.writes.dirty.remove(pgno) {
                     self.w.flags |= TXN_ERROR;
                     return Err(MdbError::Corrupted.into());
                 }
@@ -616,7 +623,7 @@ impl<'env> RwTxn<'env> {
             // return them to pghead. They must also leave the dirty list.
             for &pgno in self.w.loose.iter().rev() {
                 self.w.free_pgs.append(pgno);
-                self.core.dirty.remove(pgno);
+                self.core.writes.dirty.remove(pgno);
             }
             self.w.loose.clear();
         }

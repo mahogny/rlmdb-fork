@@ -33,7 +33,7 @@ use std::ptr::{self, NonNull};
 
 use rlmdb::consts::{MDB_NOLOCK, MDB_RDONLY, MDB_TXN_KEEP, MDB_TXN_PREPARE};
 
-use crate::erased::{ErasedRoTxn, ErasedRwTxn};
+use crate::erased::ErasedRwTxn;
 use crate::handles::{MDB_env, MDB_txn};
 use crate::SUCCESS;
 
@@ -157,7 +157,9 @@ pub unsafe extern "C" fn mdb_txn_begin(
             Err(code) => code,
         };
     }
-    let begun = if flags & MDB_RDONLY == 0 {
+    let begun = if flags & MDB_RDONLY != 0 {
+        MDB_txn::begin_read(env_ptr)
+    } else {
         if e.writer_is_this_thread() {
             // This thread holds the writer lock. Waiting for it would
             // never end.
@@ -166,19 +168,17 @@ pub unsafe extern "C" fn mdb_txn_begin(
         let lock_file = open.flags().bits() & MDB_NOLOCK == 0;
         // SAFETY: the environment lives in `e` until mdb_env_close, which
         // lmdb.h forbids while transactions are alive.
-        unsafe { ErasedRwTxn::begin(open) }.map(|rw| MDB_txn::new_top_write(env_ptr, rw, lock_file))
-    } else {
-        // SAFETY: as above.
-        unsafe { ErasedRoTxn::begin(open) }.map(|ro| MDB_txn::new_read(env_ptr, ro))
+        unsafe { ErasedRwTxn::begin(open) }
+            .map(|rw| Box::into_raw(Box::new(MDB_txn::new_top_write(env_ptr, rw, lock_file))))
+            .map_err(|e| e.to_err_code())
     };
     match begun {
-        Ok(t) => {
-            let handle = Box::into_raw(Box::new(t));
+        Ok(handle) => {
             // SAFETY: txn is non-NULL and writable (lmdb.h).
             unsafe { *txn = handle };
             SUCCESS
         }
-        Err(err) => err.to_err_code(),
+        Err(code) => code,
     }
 }
 

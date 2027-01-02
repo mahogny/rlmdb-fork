@@ -119,10 +119,11 @@ pub(crate) struct ParentParts<'a> {
 
 impl NestedParent for RwTxn<'_> {
     fn parts(&mut self) -> ParentParts<'_> {
+        let writes = &mut *self.core.writes;
         ParentParts {
-            dirty: &mut self.core.dirty,
-            spilled: &mut self.core.spilled,
-            parents: &mut self.core.parents,
+            dirty: &mut writes.dirty,
+            spilled: &mut writes.spilled,
+            parents: &mut writes.parents,
             dbs: self.core.dbs.get_mut(),
             next_pgno: &mut self.core.next_pgno,
             allocations: &mut self.core.allocations,
@@ -214,9 +215,9 @@ impl<'env> RwTxn<'env> {
         let mut core = TxnCore::new(self.core.env, dbs);
         // The slots that this transaction or an ancestor has changes in.
         // Their views stay as they are while the child runs.
-        core.held_slots = (CORE_DBS as usize..core.dbs.get_mut().len())
+        core.writes.held_slots = (CORE_DBS as usize..core.dbs.get_mut().len())
             .filter_map(|i| self.core.changes_in_slot(i).map(|id| (i, id)))
-            .chain(self.core.held_slots.iter().copied())
+            .chain(self.core.writes.held_slots.iter().copied())
             .collect();
         core.map = Arc::clone(&self.core.map);
         core.txnid = self.core.txnid;
@@ -224,13 +225,13 @@ impl<'env> RwTxn<'env> {
         core.allocations = self.core.allocations;
         core.node_moves = self.core.node_moves;
         let mut layer = Layer {
-            dirty: std::mem::take(&mut self.core.dirty),
-            spilled: std::mem::take(&mut self.core.spilled),
+            dirty: std::mem::take(&mut self.core.writes.dirty),
+            spilled: std::mem::take(&mut self.core.writes.spilled),
         };
         // The child allocates from the parent's spare buffers.
-        core.dirty.give_pool(layer.dirty.take_pool());
-        core.parents = std::iter::once(layer)
-            .chain(std::mem::take(&mut self.core.parents))
+        core.writes.dirty.give_pool(layer.dirty.take_pool());
+        core.writes.parents = std::iter::once(layer)
+            .chain(std::mem::take(&mut self.core.writes.parents))
             .collect();
 
         // mdb_cursor_shadow: the child tracks the parent's cursors.
@@ -302,21 +303,21 @@ impl<'env> RwTxn<'env> {
         if how != End::Commit {
             // Reads now see the parent's state, so drop our own pages
             // first.
-            self.core.dirty.clear();
-            self.core.spilled.clear();
+            self.core.writes.dirty.clear();
+            self.core.writes.spilled.clear();
             let main = p.dbs[MAIN_DBI as usize].db;
             self.close_vanished_handles(main, Some(p.dbs.as_slice()));
         }
 
         // The parent's pages come back.
-        let mut layers = std::mem::take(&mut self.core.parents).into_iter();
+        let mut layers = std::mem::take(&mut self.core.writes.parents).into_iter();
         let mine = layers.next().unwrap_or_default();
         *p.parents = layers.collect();
         let mut p_dirty = mine.dirty;
         let mut p_spilled = mine.spilled;
         // The spare buffers go back first, so that the pages the parent
         // drops below are recycled.
-        p_dirty.give_pool(self.core.dirty.take_pool());
+        p_dirty.give_pool(self.core.writes.dirty.take_pool());
 
         let mut cursors = std::mem::take(&mut self.w.cursors);
         let depth = cursors.depth();
@@ -351,8 +352,8 @@ impl<'env> RwTxn<'env> {
                 pe.state |= keep_new;
             }
 
-            let child_dirty = std::mem::take(&mut self.core.dirty);
-            let child_spilled = std::mem::take(&mut self.core.spilled);
+            let child_dirty = std::mem::take(&mut self.core.writes.dirty);
+            let child_spilled = std::mem::take(&mut self.core.writes.spilled);
             // Remove anything in our dirty list from parent's spill list.
             if !p_spilled.is_empty() {
                 for pgno in child_dirty.pgnos() {
@@ -424,7 +425,7 @@ impl<'env> RwTxn<'env> {
                     // Only what an ancestor holds counts. This transaction
                     // may have dropped a second database from the slot, and
                     // that drop is undone as well.
-                    let mut held = self.core.held_slots.iter();
+                    let mut held = self.core.writes.held_slots.iter();
                     if !held.any(|&(s, h)| s == i && h != id) {
                         registry.reopen_unused(i, slot);
                     }
@@ -497,8 +498,8 @@ impl<'env> RwTxn<'env> {
         *p.dirty = p_dirty;
         *p.spilled = p_spilled;
 
-        self.core.dirty.clear();
-        self.core.spilled.clear();
+        self.core.writes.dirty.clear();
+        self.core.writes.spilled.clear();
         self.w.free_pgs.clear();
         self.w.loose.clear();
         self.w.pghead = None;

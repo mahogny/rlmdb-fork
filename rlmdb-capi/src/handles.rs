@@ -149,7 +149,7 @@ use rlmdb::consts::{DEFAULT_READERS, MDB_NOLOCK};
 use rlmdb::{CursorId, Dbi, Environment, FeatureRequests, Format, PreparedTxn, RwTxn, Transaction};
 
 use crate::erased::{
-    ErasedInactiveTxn, ErasedPreparedTxn, ErasedRoCursor, ErasedRoTxn, ErasedRwTxn,
+    ErasedInactiveTxn, ErasedPreparedTxn, ErasedRoCursor, ErasedRoTxn, ErasedRwTxn, RoTxnSpace,
 };
 use crate::txn::WRITE_TXN_OF_OTHER_THREAD;
 #[cfg(doc)]
@@ -465,6 +465,9 @@ pub(crate) fn prepared_dbi_check(
 pub struct MDB_txn {
     env: NonNull<MDB_env>,
     state: RefCell<TxnState>,
+    /// Where the transaction of [`TxnState::Read`] is. Only `state` refers
+    /// to it.
+    read_space: RoTxnSpace,
     /// Whether this is a write transaction, that is, one without
     /// `MDB_TXN_RDONLY`.
     write: bool,
@@ -497,13 +500,25 @@ pub struct MDB_txn {
 }
 
 impl MDB_txn {
-    /// Makes a handle for the read transaction `txn` of `env`.
+    /// Begins a read transaction of `env`, and returns its new handle.
     ///
     /// `env` is the pointer the caller passed to `mdb_txn_begin`. It is
     /// kept as it is, because `mdb_txn_env` hands it back.
-    pub(crate) fn new_read(env: NonNull<MDB_env>, txn: ErasedRoTxn) -> MDB_txn {
-        let txnid = rlmdb::Transaction::id(txn.txn());
-        MDB_txn::new(env, TxnState::Read(txn), txnid, ptr::null_mut())
+    pub(crate) fn begin_read(env: NonNull<MDB_env>) -> Result<*mut MDB_txn, c_int> {
+        // The transaction is stored in the handle, so the handle gets its
+        // address first. Until then it is one that has no transaction, which
+        // a renew begins.
+        let handle = Box::new(MDB_txn::new(env, TxnState::Finished, 0, ptr::null_mut()));
+        let handle = Box::into_raw(handle);
+        // SAFETY: the handle was just made, and nobody else has it.
+        match unsafe { &*handle }.renew() {
+            crate::SUCCESS => Ok(handle),
+            code => {
+                // SAFETY: as above. A failed renew stores nothing in it.
+                drop(unsafe { Box::from_raw(handle) });
+                Err(code)
+            }
+        }
     }
 
     /// Makes a handle for the write transaction `txn` of `env`. For a
@@ -523,6 +538,7 @@ impl MDB_txn {
             env,
             write: matches!(state, TxnState::Write(_)),
             state: RefCell::new(state),
+            read_space: RoTxnSpace::empty(),
             txnid: Cell::new(txnid),
             cursors: RefCell::new(Vec::new()),
             parent,
@@ -810,11 +826,14 @@ impl MDB_txn {
             return libc::EINVAL;
         };
         let renewed = match std::mem::replace(&mut *state, TxnState::Finished) {
-            TxnState::Reset(inactive) => inactive.renew(),
+            // SAFETY: the handle is on the heap and does not move. Whoever
+            // frees it drops its state first. The space is empty, because the
+            // state was not `Read`.
+            TxnState::Reset(inactive) => unsafe { inactive.renew(&self.read_space) },
             TxnState::Finished => match self.env().open_env() {
                 // SAFETY: the environment outlives its transactions
-                // (crate::erased rule 1).
-                Some(env) => unsafe { ErasedRoTxn::begin(env) },
+                // (crate::erased rule 1). For the space, see above.
+                Some(env) => unsafe { ErasedRoTxn::begin(env, &self.read_space) },
                 None => return libc::EINVAL,
             },
             active @ (TxnState::Read(_)
@@ -1101,7 +1120,11 @@ impl MDB_txn {
         }
         txn.release_cursors(true);
         txn.forget_writer_thread();
-        // SAFETY: as in commit_and_free. Dropping the state aborts.
+        // This aborts the transaction. It must happen before the handle is a
+        // box again, because a read transaction is stored in the handle
+        // (crate::erased rule 2).
+        drop(txn.state.replace(TxnState::Finished));
+        // SAFETY: as in commit_and_free.
         let handle = unsafe { Box::from_raw(p) };
         let parent = handle.parent;
         drop(handle);

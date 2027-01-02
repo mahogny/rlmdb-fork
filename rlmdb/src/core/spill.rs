@@ -61,7 +61,7 @@ impl<'env> RwTxn<'env> {
     fn page_spill0(&mut self, m0: CRef, need: usize) -> Result<()> {
         // C 1.0 never spills with MDB_WRITEMAP. Its room never runs out
         // either, see `RwTxn::begin`.
-        if self.core.dirty.is_mapped() && !self.core.layout.spills_with_write_map() {
+        if self.core.writes.dirty.is_mapped() && !self.core.layout.spills_with_write_map() {
             return Ok(());
         }
         // Preserve pages which may soon be dirtied again.
@@ -74,10 +74,10 @@ impl<'env> RwTxn<'env> {
         // Flush from the tail forward, this saves a lot of shifting later
         // on (in C). With MDB_WRITEMAP C 0.9's list is in the order the
         // pages became dirty, not sorted.
-        let pgnos: Vec<u64> = if self.core.dirty.is_mapped() {
-            self.core.dirty.pgnos_by_age()
+        let pgnos: Vec<u64> = if self.core.writes.dirty.is_mapped() {
+            self.core.writes.dirty.pgnos_by_age()
         } else {
-            self.core.dirty.pgnos().collect()
+            self.core.writes.dirty.pgnos().collect()
         };
         let mut chosen: Vec<u64> = Vec::new();
         for &pgno in pgnos.iter().rev() {
@@ -87,6 +87,7 @@ impl<'env> RwTxn<'env> {
             let l = self.core.layout;
             let flags = self
                 .core
+                .writes
                 .dirty
                 .get(pgno)
                 .map_or(0, |p| page_ops::flags(l, p));
@@ -95,7 +96,13 @@ impl<'env> RwTxn<'env> {
             }
             // Can't spill twice, make sure it's not already in a parent's
             // spill list.
-            if self.core.parents.iter().any(|l| l.spilled.contains(&pgno)) {
+            if self
+                .core
+                .writes
+                .parents
+                .iter()
+                .any(|l| l.spilled.contains(&pgno))
+            {
                 continue;
             }
             chosen.push(pgno);
@@ -106,7 +113,7 @@ impl<'env> RwTxn<'env> {
         // Flush the spilled part of the dirty list. With MDB_WRITEMAP this
         // only marks the pages clean, because they are in the map.
         self.write_pages(&chosen)?;
-        self.core.spilled.extend(chosen);
+        self.core.writes.spilled.extend(chosen);
         Ok(())
     }
 
@@ -124,7 +131,7 @@ impl<'env> RwTxn<'env> {
         let mut keep = Vec::new();
         let l = self.core.layout;
         let mut mark = |pgno: u64| {
-            if let Some(page) = self.core.dirty.get(pgno) {
+            if let Some(page) = self.core.writes.dirty.get(pgno) {
                 if page_ops::flags(l, page) & MASK == P_DIRTY {
                     keep.push(pgno);
                 }
@@ -208,23 +215,24 @@ impl<'env> RwTxn<'env> {
         // again, as with C's `np = mp`. Otherwise the dirty page is a copy
         // of it.
         let map = std::sync::Arc::clone(&self.core.map);
-        let init = if self.core.dirty.is_mapped() {
+        let init = if self.core.writes.dirty.is_mapped() {
             NewPage::InPlace
         } else {
             NewPage::Copy(map.slice(off, len).ok_or(MdbError::PageNotFound)?)
         };
         if level == 1 {
             // If in current txn, this page is no longer spilled.
-            self.core.spilled.remove(&pgno);
+            self.core.writes.spilled.remove(&pgno);
         }
         // Otherwise, if belonging to a parent txn, the page remains spilled
         // until the child commits.
         let l = self.core.layout;
         let page = self
             .core
+            .writes
             .dirty
             .add(pgno, len, init)
-            .and_then(|slot| self.core.dirty.at_mut(slot, pgno))
+            .and_then(|slot| self.core.writes.dirty.at_mut(slot, pgno))
             .ok_or(MdbError::Corrupted)?;
         let flags = page_ops::flags(l, page);
         page_ops::set_flags(l, page, flags | P_DIRTY);
@@ -327,8 +335,8 @@ mod tests {
             txn.put(db, &key(i), &value(i, 0, ps + 1), WriteFlags::empty())
                 .unwrap();
         }
-        assert!(txn.core.spilled.len() > 1000);
-        assert!(txn.core.dirty.len() <= 100);
+        assert!(txn.core.writes.spilled.len() > 1000);
+        assert!(txn.core.writes.dirty.len() <= 100);
         // Overwrite spilled overflow pages in place, which unspills them,
         // and free some. Spilled runs go back to the reclaimed pages, if
         // there are any.
@@ -386,7 +394,7 @@ mod tests {
                     .unwrap();
             }
         }
-        assert!(!txn.core.spilled.is_empty(), "no spill");
+        assert!(!txn.core.writes.spilled.is_empty(), "no spill");
         let (k, _) = txn
             .cursor_get(c2, None, None, CursorOp::GetCurrent)
             .unwrap()
@@ -413,11 +421,11 @@ mod tests {
     fn fill_until_spill(t: &mut RwTxn<'_>, db: Dbi, start: u32, len: usize) -> u32 {
         let mut i = start;
         loop {
-            let before = t.core.spilled.len();
+            let before = t.core.writes.spilled.len();
             t.put(db, &key(i), &value(i, 0, len), WriteFlags::empty())
                 .unwrap();
             i += 1;
-            if t.core.spilled.len() > before {
+            if t.core.writes.spilled.len() > before {
                 return i;
             }
         }
@@ -436,7 +444,7 @@ mod tests {
                 i = fill_until_spill(&mut t, db, i, ps / 3);
             }
             let top = i;
-            assert!(!t.core.spilled.is_empty(), "parent spilled");
+            assert!(!t.core.writes.spilled.is_empty(), "parent spilled");
             let n = {
                 let mut c = t.begin_nested_txn().unwrap();
                 // Touch pages the parent spilled or still has dirty, and
@@ -463,7 +471,7 @@ mod tests {
                     }
                     g.commit().unwrap();
                 }
-                assert!(!c.core.spilled.is_empty(), "child spilled");
+                assert!(!c.core.writes.spilled.is_empty(), "child spilled");
                 assert_eq!(c.get(db, &key(1)).unwrap(), None);
                 if commit_child {
                     c.commit().unwrap();
@@ -625,7 +633,7 @@ mod tests {
             }
             assert!(got == model, "round {round}");
         }
-        assert!(!t.core.spilled.is_empty(), "no spill");
+        assert!(!t.core.writes.spilled.is_empty(), "no spill");
         for c in cur {
             t.close_cursor(c);
         }
@@ -693,7 +701,7 @@ mod tests {
             assert_eq!((k, got), (&left[..], &v[..]), "round {round}");
             overwrite(&mut t, &[c], 40 + round, &mut model);
         }
-        assert!(!t.core.spilled.is_empty(), "no spill");
+        assert!(!t.core.writes.spilled.is_empty(), "no spill");
         t.close_cursor(c);
         t.commit().unwrap();
         audit(&env);

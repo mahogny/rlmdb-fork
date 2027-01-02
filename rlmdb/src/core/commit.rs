@@ -110,7 +110,7 @@ impl<'env> RwTxn<'env> {
         // borrow the transaction. Handle-based cursors may be alive.
         self.w.cursors.clear();
 
-        if self.core.dirty.is_empty() && self.w.flags & (TXN_DIRTY | TXN_SPILLS) == 0 {
+        if self.core.writes.dirty.is_empty() && self.w.flags & (TXN_DIRTY | TXN_SPILLS) == 0 {
             return Ok(false);
         }
 
@@ -166,7 +166,7 @@ impl<'env> RwTxn<'env> {
         let txnid = self.core.txnid;
         let mut runs = std::mem::take(&mut self.w.flush);
         runs.clear();
-        self.core.dirty.for_each_mut(|pgno, slot, page| {
+        self.core.writes.dirty.for_each_mut(|pgno, slot, page| {
             let flags = page_ops::flags(l, page);
             // Don't flush this page yet.
             if flags & (P_LOOSE | P_KEEP) != 0 {
@@ -204,9 +204,15 @@ impl<'env> RwTxn<'env> {
         let txnid = self.core.txnid;
         let mut runs = Vec::with_capacity(pgnos.len());
         for &pgno in pgnos {
-            let slot = self.core.dirty.find(pgno).ok_or(MdbError::Corrupted)?;
+            let slot = self
+                .core
+                .writes
+                .dirty
+                .find(pgno)
+                .ok_or(MdbError::Corrupted)?;
             let page = self
                 .core
+                .writes
                 .dirty
                 .at_mut(slot, pgno)
                 .ok_or(MdbError::Corrupted)?;
@@ -231,14 +237,14 @@ impl<'env> RwTxn<'env> {
         if !runs.is_empty() {
             self.before_first_write()?;
         }
-        if !self.core.dirty.is_mapped() {
+        if !self.core.writes.dirty.is_mapped() {
             self.write_batches(runs)?;
         }
 
         // Drop the written pages from the dirty list. Both lists are
         // ascending.
         let mut next = runs.iter().map(|w| w.0).peekable();
-        self.core.dirty.retain(|pgno, _| {
+        self.core.writes.dirty.retain(|pgno, _| {
             while next.peek().is_some_and(|&w| w < pgno) {
                 next.next();
             }
@@ -253,7 +259,7 @@ impl<'env> RwTxn<'env> {
         let ps = self.psize();
         let env = self.core.env;
         let file = env.data_file();
-        let dirty = &self.core.dirty;
+        let dirty = &self.core.writes.dirty;
         let end = runs
             .iter()
             .map(|&(pgno, _, size)| pgno * ps as u64 + size as u64);

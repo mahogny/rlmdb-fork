@@ -1697,9 +1697,9 @@ mod tests {
         rewrite_keys(&mut txn, round, 0..KEYS / 2);
         let mut spilled = txn.w.flags & TXN_SPILLS != 0;
         let mut child = txn.begin_nested_txn().unwrap();
-        let before = child.core.spilled.len();
+        let before = child.core.writes.spilled.len();
         rewrite_keys(&mut child, round, KEYS / 2..KEYS);
-        spilled &= child.core.spilled.len() > before;
+        spilled &= child.core.writes.spilled.len() > before;
         child.commit().unwrap();
         txn.commit().unwrap();
         spilled

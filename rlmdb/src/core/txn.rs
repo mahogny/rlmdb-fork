@@ -69,7 +69,9 @@
 //! Writers of the process then keep the pages of the snapshot, as they
 //! would for a slot in the lock file.
 
+use crate::os::DataMap;
 use std::cell::RefCell;
+use std::ops::{Deref, DerefMut};
 
 use crate::cmp::{CmpFn, Comparator};
 use crate::consts::*;
@@ -155,6 +157,65 @@ pub trait Transaction {
     fn stat(&self, db: Dbi) -> Result<Stat>;
 }
 
+/// What only a write transaction has: its changes, and those of its parents.
+#[derive(Debug, Default)]
+pub(crate) struct Writes {
+    /// `mt_u.dirty_list`: pages written by a write transaction. It
+    /// is empty for a new one.
+    pub(crate) dirty: DirtyPages,
+    /// `mt_spill_pgs`: pages this write transaction wrote to the data file
+    /// before commit to make room in the dirty list (`mdb_page_spill`).
+    pub(crate) spilled: SpillSet,
+    /// For a nested transaction: the dirty and spilled pages of its parent,
+    /// grandparent, …, nearest first. They are consulted after its own.
+    pub(crate) parents: Vec<Layer>,
+    /// For a nested transaction: the DBI slots in which an ancestor has
+    /// changes that it has not written back yet, each with the [`name_id`]
+    /// of the changed database. See [`TxnCore::changes_in_slot`].
+    ///
+    /// [`name_id`]: crate::core::dbi::name_id
+    pub(crate) held_slots: Vec<(usize, u64)>,
+}
+
+/// The [`Writes`] of a transaction. A read transaction has none.
+///
+/// They are behind a pointer, as in C. A read transaction is begun and ended
+/// very often, and would otherwise set all of this up for nothing.
+#[derive(Debug, Default)]
+pub(crate) struct WriterPart(Option<Box<Writes>>);
+
+impl WriterPart {
+    /// The [`Writes`] of a new write transaction.
+    fn new() -> WriterPart {
+        WriterPart(Some(Box::default()))
+    }
+
+    /// The [`Writes`], or `None` in a read transaction.
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&Writes> {
+        self.0.as_deref()
+    }
+}
+
+/// For code that only runs in a write transaction.
+impl Deref for WriterPart {
+    type Target = Writes;
+
+    /// # Panics
+    /// In a read transaction.
+    #[inline]
+    fn deref(&self) -> &Writes {
+        self.0.as_deref().expect("a write transaction")
+    }
+}
+
+impl DerefMut for WriterPart {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Writes {
+        self.0.get_or_insert_default()
+    }
+}
+
 /// The state that every transaction has: its snapshot and its view of the
 /// DBI table. It is `MDB_txn` without the write-only parts.
 ///
@@ -165,8 +226,8 @@ pub trait Transaction {
 /// transaction has no written pages, so both go straight to the map.
 pub(crate) struct TxnCore<'env> {
     pub(crate) env: &'env Environment,
-    /// `true` for a read transaction (`MDB_RDONLY`): `dirty`, `spilled`
-    /// and `parents` stay empty, and page lookups skip them.
+    /// `true` for a read transaction (`MDB_RDONLY`): `writes` is empty, and
+    /// page lookups skip it.
     read_only: bool,
     /// The environment's page size (`me_psize`), used on every lookup.
     page_size: usize,
@@ -184,21 +245,9 @@ pub(crate) struct TxnCore<'env> {
     pub(crate) next_pgno: u64,
     /// `mt_dbs` + `mt_dbflags` (+ seqs and comparators), one per DBI slot.
     pub(crate) dbs: RefCell<Vec<TxnDb>>,
-    /// `mt_u.dirty_list`: pages written by a write transaction. Always
-    /// empty for read transactions.
-    pub(crate) dirty: DirtyPages,
-    /// `mt_spill_pgs`: pages this write transaction wrote to the data file
-    /// before commit to make room in the dirty list (`mdb_page_spill`).
-    pub(crate) spilled: SpillSet,
-    /// For a nested transaction: the dirty and spilled pages of its parent,
-    /// grandparent, …, nearest first. They are consulted after its own.
-    pub(crate) parents: Vec<Layer>,
-    /// For a nested transaction: the DBI slots in which an ancestor has
-    /// changes that it has not written back yet, each with the [`name_id`]
-    /// of the changed database. See [`TxnCore::changes_in_slot`].
-    ///
-    /// [`name_id`]: crate::core::dbi::name_id
-    pub(crate) held_slots: Vec<(usize, u64)>,
+    /// The pages that a write transaction changed, and more that only a write
+    /// transaction has.
+    pub(crate) writes: WriterPart,
     /// The number of pages that a write transaction and its committed
     /// children allocated so far. It is part of [`TxnCore::walk_limit`] and
     /// [`TxnCore::page_limit`].
@@ -222,20 +271,22 @@ pub(crate) enum PageSource<'a> {
 }
 
 impl<'env> TxnCore<'env> {
+    /// The state of a write transaction without a snapshot yet.
     pub(crate) fn new(env: &'env Environment, dbs: Vec<TxnDb>) -> TxnCore<'env> {
+        TxnCore::with_writes(env, dbs, WriterPart::new())
+    }
+
+    fn with_writes(env: &'env Environment, dbs: Vec<TxnDb>, writes: WriterPart) -> TxnCore<'env> {
         TxnCore {
             env,
-            read_only: false,
+            read_only: writes.get().is_none(),
             page_size: env.page_size(),
             layout: env.layout(),
             map: env.data_map(),
             txnid: 0,
             next_pgno: 0,
             dbs: RefCell::new(dbs),
-            dirty: DirtyPages::new(),
-            spilled: SpillSet::new(),
-            parents: Vec::new(),
-            held_slots: Vec::new(),
+            writes,
             allocations: 0,
             node_moves: 0,
         }
@@ -243,10 +294,7 @@ impl<'env> TxnCore<'env> {
 
     /// [`TxnCore::new`] for a read transaction.
     fn new_read_only(env: &'env Environment, dbs: Vec<TxnDb>) -> TxnCore<'env> {
-        TxnCore {
-            read_only: true,
-            ..TxnCore::new(env, dbs)
-        }
+        TxnCore::with_writes(env, dbs, WriterPart::default())
     }
 
     /// Whether this is a write transaction, nested or not.
@@ -267,15 +315,18 @@ impl<'env> TxnCore<'env> {
     /// only if `own_dirty`.
     #[inline]
     fn locate_in(&self, pgno: u64, own_dirty: bool) -> PageSource<'_> {
-        if !self.spilled.is_empty() && self.spilled.contains(&pgno) {
+        let Some(writes) = self.writes.get() else {
+            return PageSource::Clean;
+        };
+        if !writes.spilled.is_empty() && writes.spilled.contains(&pgno) {
             return PageSource::Spilled(1);
         }
         if own_dirty {
-            if let Some(buf) = self.dirty.get(pgno) {
+            if let Some(buf) = writes.dirty.get(pgno) {
                 return PageSource::Dirty(buf, 1);
             }
         }
-        for (i, layer) in self.parents.iter().enumerate() {
+        for (i, layer) in writes.parents.iter().enumerate() {
             if !layer.spilled.is_empty() && layer.spilled.contains(&pgno) {
                 return PageSource::Spilled(i + 2);
             }
@@ -448,7 +499,7 @@ impl<'env> TxnCore<'env> {
     /// set.
     #[inline]
     pub(crate) fn page_by_slot(&self, pgno: u64, slot: PageSlot) -> Result<PageRef<'_>> {
-        match self.dirty.at(slot, pgno) {
+        match self.writes.dirty.at(slot, pgno) {
             Some(buf) => PageRef::with_layout(&buf[..self.page_size], self.layout)
                 .ok_or_else(|| MdbError::Corrupted.into()),
             None => self.page(pgno),
@@ -466,12 +517,13 @@ impl<'env> TxnCore<'env> {
         pgno: u64,
         hint: PageSlot,
     ) -> Result<(PageRef<'_>, PageSlot)> {
-        let found = match self.dirty.at(hint, pgno) {
+        let found = match self.writes.dirty.at(hint, pgno) {
             Some(buf) => Some((buf, hint)),
             None => self
+                .writes
                 .dirty
                 .find(pgno)
-                .and_then(|s| Some((self.dirty.at(s, pgno)?, s))),
+                .and_then(|s| Some((self.writes.dirty.at(s, pgno)?, s))),
         };
         match found {
             Some((buf, slot)) => {
@@ -729,10 +781,11 @@ fn newer_commit_on_file(env: &Environment, txnid: u64, meta: &Meta) -> bool {
 /// (`KNOWN_C_BUGS.md` row 68).
 fn take_previous(
     env: &Environment,
+    map: &DataMap,
     lock: &LockRegion,
     index: usize,
     writer_held: bool,
-    mut copy_meta: impl FnMut(&Environment, usize) -> Result<Meta>,
+    mut copy_meta: impl FnMut(&Environment, &DataMap, usize) -> Result<Meta>,
 ) -> Result<(u64, Meta)> {
     let _writer = if writer_held {
         None
@@ -740,7 +793,7 @@ fn take_previous(
         lock.lock_writer(|| env.published_meta().map(|m| m.txnid))?;
         Some(WriterMutex(lock))
     };
-    let metas = [copy_meta(env, 0)?, copy_meta(env, 1)?];
+    let metas = [copy_meta(env, map, 0)?, copy_meta(env, map, 1)?];
     let meta = metas[pick_index(&metas, Pick::Previous)];
     lock.set_slot_txnid(index, meta.txnid.min(lock.txnid()));
     // Seen by every writer that locks the writer mutex after we unlock it.
@@ -822,14 +875,14 @@ impl std::fmt::Debug for RoTxn<'_> {
 impl<'env> RoTxn<'env> {
     /// `mdb_txn_begin(env, NULL, MDB_RDONLY)`.
     pub(crate) fn begin(env: &'env Environment) -> Result<RoTxn<'env>> {
-        RoTxn::begin_with(env, Environment::read_meta)
+        RoTxn::begin_with(env, Environment::read_meta_in)
     }
 
     /// [`RoTxn::begin`], where `copy_meta` copies and validates the meta
     /// page. See [`RoTxn::take_snapshot`].
     fn begin_with(
         env: &'env Environment,
-        copy_meta: impl FnMut(&Environment, usize) -> Result<Meta>,
+        copy_meta: impl FnMut(&Environment, &DataMap, usize) -> Result<Meta>,
     ) -> Result<RoTxn<'env>> {
         let slot = match env.readers() {
             ReaderTable::Shared(lock) => ReaderSlot::Shared {
@@ -844,7 +897,7 @@ impl<'env> RoTxn<'env> {
         // Built before the snapshot is taken so that Drop releases the slot
         // if anything below fails.
         let mut txn = RoTxn {
-            core: TxnCore::new_read_only(env, Vec::new()),
+            core: TxnCore::new_read_only(env, env.spare_dbs.take()),
             slot,
         };
         txn.take_snapshot(copy_meta, false)?;
@@ -854,21 +907,26 @@ impl<'env> RoTxn<'env> {
     /// The read-only branch of `mdb_txn_renew0`.
     ///
     /// `copy_meta` copies and validates a meta page. Normally it is
-    /// `Environment::read_meta`. Tests pass one that fails as a torn copy
+    /// `Environment::read_meta_in`. Tests pass one that fails as a torn copy
     /// would.
     ///
     /// `writer_held` says that the caller holds the writer mutex of the
     /// lock file. A plain copy does.
     fn take_snapshot(
         &mut self,
-        mut copy_meta: impl FnMut(&Environment, usize) -> Result<Meta>,
+        mut copy_meta: impl FnMut(&Environment, &DataMap, usize) -> Result<Meta>,
         writer_held: bool,
     ) -> Result<()> {
         let env = self.core.env;
+        // The transaction has its share of the map already. So the meta page
+        // is read without a lock, as in C. An incremental load rewrites meta
+        // pages, but it refuses to run once our snapshot is published. If it
+        // runs already, `wait_map_unlocked` waits for it.
+        let map: &DataMap = &self.core.map;
         let mut torn = TornCopies::default();
         let (txnid, meta) = match &self.slot {
             ReaderSlot::Shared { lock, index } if env.reads_prev_shared() => {
-                take_previous(env, lock, *index, writer_held, copy_meta)?
+                take_previous(env, map, lock, *index, writer_held, copy_meta)?
             }
             ReaderSlot::Shared { lock, index } => loop {
                 // Take the snapshot that `mti_txnid` names, also while it
@@ -878,7 +936,8 @@ impl<'env> RoTxn<'env> {
                 // or may have failed. Writers build on `mti_txnid`
                 // (`KNOWN_C_BUGS.md` row 45).
                 let txnid = lock.publish_current_txnid(*index, || env.current_txnid(lock));
-                let copy = copy_meta(env, (txnid & 1) as usize);
+                env.wait_map_unlocked();
+                let copy = copy_meta(env, map, (txnid & 1) as usize);
                 let Some(meta) = torn.check(copy, || env.current_txnid(lock) != txnid)? else {
                     continue;
                 };
@@ -907,7 +966,8 @@ impl<'env> RoTxn<'env> {
                 //   publication. Such a writer has txnid + 3 or more, see
                 //   `find_oldest`.
                 let txnid = shared.publish_current_txnid(slot);
-                let copy = copy_meta(env, (txnid & 1) as usize);
+                env.wait_map_unlocked();
+                let copy = copy_meta(env, map, (txnid & 1) as usize);
                 let Some(meta) = torn.check(copy, || shared.txnid() != txnid)? else {
                     continue;
                 };
@@ -988,6 +1048,11 @@ impl Drop for RoTxn<'_> {
     /// give the slot back.
     fn drop(&mut self) {
         self.slot.release();
+        let dbs = std::mem::take(self.core.dbs.get_mut());
+        // It is empty after a reset.
+        if dbs.capacity() > 0 {
+            self.core.env.spare_dbs.put(dbs);
+        }
     }
 }
 
@@ -1079,7 +1144,7 @@ impl<'env> InactiveTxn<'env> {
                 return Err(MdbError::BadRslot.into());
             }
         }
-        txn.take_snapshot(Environment::read_meta, writer_held)?;
+        txn.take_snapshot(Environment::read_meta_in, writer_held)?;
         Ok(txn)
     }
 
@@ -1140,14 +1205,14 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let env = open(dir.path(), no_lock);
             let copies = Cell::new(0);
-            let txn = RoTxn::begin_with(&env, |env: &Environment, i: usize| {
+            let txn = RoTxn::begin_with(&env, |env: &Environment, map: &DataMap, i: usize| {
                 copies.set(copies.get() + 1);
                 if copies.get() == 1 {
                     // A commit lands during the copy, which comes out torn.
                     commit(env, 2);
                     return Err(invalid_meta());
                 }
-                env.read_meta(i)
+                env.read_meta_in(map, i)
             })
             .unwrap();
             assert_eq!(copies.get(), 2, "no_lock {no_lock}");
@@ -1166,7 +1231,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let env = open(dir.path(), no_lock);
             let copies = Cell::new(0);
-            let e = RoTxn::begin_with(&env, |_: &Environment, _: usize| {
+            let e = RoTxn::begin_with(&env, |_: &Environment, _: &DataMap, _: usize| {
                 copies.set(copies.get() + 1);
                 Err(invalid_meta())
             })
@@ -1198,7 +1263,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let env = open(dir.path(), no_lock);
             let copies = Cell::new(0u32);
-            let e = RoTxn::begin_with(&env, |env: &Environment, _: usize| {
+            let e = RoTxn::begin_with(&env, |env: &Environment, _: &DataMap, _: usize| {
                 copies.set(copies.get() + 1);
                 commit(env, copies.get() as u8 + 1);
                 Err(invalid_meta())

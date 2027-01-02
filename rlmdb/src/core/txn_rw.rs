@@ -337,8 +337,8 @@ impl std::fmt::Debug for RwTxn<'_> {
         f.debug_struct("RwTxn")
             .field("txnid", &self.core.txnid)
             .field("depth", &self.w.cursors.depth())
-            .field("dirty_pages", &self.core.dirty.len())
-            .field("spilled_pages", &self.core.spilled.len())
+            .field("dirty_pages", &self.core.writes.dirty.len())
+            .field("spilled_pages", &self.core.writes.spilled.len())
             .field("flags", &self.w.flags)
             .finish()
     }
@@ -444,14 +444,15 @@ impl<'env> RwTxn<'env> {
             lock.state.spare = Some(spare);
             return Err(e);
         }
-        core.dirty = spare.dirty;
+        core.writes.dirty = spare.dirty;
         // With MDB_WRITEMAP the dirty pages are pages of the map. C's
         // `mdb_page_alloc` takes `me_map + pgno * psize` then. C 1.0 also
         // keeps no dirty list with the flag. So it never runs out of room
         // and never spills.
         let write_map = env.write_map();
         if write_map {
-            core.dirty
+            core.writes
+                .dirty
                 .use_map(Some((Arc::clone(&*core.map), env.page_size())));
         }
         let dirty_room = if write_map && !env.layout().spills_with_write_map() {
@@ -534,8 +535,8 @@ impl<'env> RwTxn<'env> {
         }
         registry.end_reservations();
         self.w.cursors.clear();
-        self.core.dirty.clear();
-        self.core.spilled.clear();
+        self.core.writes.dirty.clear();
+        self.core.writes.spilled.clear();
         if !keep {
             if let Some(main) = self.w.base_main {
                 self.close_vanished_handles(main, None);
@@ -563,7 +564,7 @@ impl<'env> RwTxn<'env> {
     /// Returns the emptied containers of this top-level transaction, for
     /// the environment to keep, see [`SpareTxn`].
     fn spare(&mut self) -> SpareTxn {
-        let mut dirty = std::mem::take(&mut self.core.dirty);
+        let mut dirty = std::mem::take(&mut self.core.writes.dirty);
         dirty.recycle(SPARE_ENTRIES);
         let mut dbs = std::mem::take(self.core.dbs.get_mut());
         dbs.clear();

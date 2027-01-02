@@ -50,7 +50,7 @@ use std::sync::{Mutex, RwLock, RwLockWriteGuard};
 use crate::cmp::{CmpFn, Comparator};
 use crate::consts::*;
 use crate::core::cursor::Cursor;
-use crate::core::txn::TxnCore;
+use crate::core::txn::{TxnCore, Writes};
 use crate::core::Stat;
 use crate::error::{Error, MdbError, Result};
 use crate::flags::DatabaseFlags;
@@ -761,9 +761,12 @@ pub(crate) fn init_txn_dbs(registry: &DbiRegistry, dbs: &mut Vec<TxnDb>, core_db
     dbs.clear();
     dbs.resize(registry.capacity(), TxnDb::UNKNOWN);
     for i in 0..CORE_DBS as usize {
-        let (key_cmp, dup_cmp) = match registry.view(i) {
-            Some(_) => DbiRegistry::comparators(&DbiSlot::default(), i, core_dbs[i].flags),
-            None => DbiRegistry::comparators(&registry.read()[i], i, core_dbs[i].flags),
+        // Nobody can give the free DB another order, so only the main DB is
+        // looked up.
+        let plain = i == FREE_DBI as usize || registry.view(i).is_some();
+        let (key_cmp, dup_cmp) = match plain {
+            true => DbiRegistry::comparators(&DbiSlot::default(), i, core_dbs[i].flags),
+            false => DbiRegistry::comparators(&registry.read()[i], i, core_dbs[i].flags),
         };
         dbs[i] = TxnDb {
             db: core_dbs[i],
@@ -1135,7 +1138,7 @@ impl TxnCore<'_> {
     pub(crate) fn choose_slot(&self, slots: &[DbiSlot], name: &[u8]) -> SlotChoice {
         let registry = &self.env.dbis;
         let id = name_id(name);
-        let nested = !self.parents.is_empty();
+        let nested = self.writes.get().is_some_and(|w| !w.parents.is_empty());
         let reserved = registry.reserved_slot(id);
         let (mut own, mut free, mut held) = (None, None, None);
         for (i, slot) in slots.iter().enumerate().skip(CORE_DBS as usize) {
@@ -1176,8 +1179,8 @@ impl TxnCore<'_> {
     /// changes to that database in its view of the slot, or a nested
     /// transaction dropped it and can still abort.
     pub(crate) fn slot_held_for_other(&self, i: usize, id: u64) -> bool {
-        self.held_slots.iter().any(|&(s, h)| s == i && h != id)
-            || self.env.dbis.is_reserved_for_other(i, id)
+        let held = |w: &Writes| w.held_slots.iter().any(|&(s, h)| s == i && h != id);
+        self.writes.get().is_some_and(held) || self.env.dbis.is_reserved_for_other(i, id)
     }
 
     /// For the abort of a nested transaction, whose view of slot `i` is

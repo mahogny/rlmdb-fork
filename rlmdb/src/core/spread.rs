@@ -10,9 +10,10 @@
 //! * The reader slots that are kept for the next transaction are in
 //!   `core::reader`.
 //! * The data map of an environment is in [`MapCell`].
+//! * The tables of database records of ended transactions are in [`Spares`].
 
 use std::ops::Deref;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockWriteGuard};
 
 use crate::os::DataMap;
@@ -43,6 +44,36 @@ pub(crate) fn places() -> impl Iterator<Item = usize> {
     (0..PLACES).map(move |i| (mine + i) % PLACES)
 }
 
+/// Values that are kept for the next transaction, so that it need not
+/// allocate them again. Each place keeps at most one.
+#[derive(Debug)]
+pub(crate) struct Spares<T>(Box<[Padded<RwLock<T>>]>);
+
+impl<T: Default> Spares<T> {
+    /// Keeps nothing yet.
+    pub(crate) fn new() -> Spares<T> {
+        Spares((0..PLACES).map(|_| Padded::default()).collect())
+    }
+
+    /// Takes the value that is kept for the calling thread. It is the default
+    /// value if none is kept, or if another thread of the same place is here
+    /// at this moment.
+    pub(crate) fn take(&self) -> T {
+        match self.0[my_place()].0.try_write() {
+            Ok(mut kept) => std::mem::take(&mut *kept),
+            Err(_) => T::default(),
+        }
+    }
+
+    /// Keeps `value` for the calling thread, in place of the one that is
+    /// there.
+    pub(crate) fn put(&self, value: T) {
+        if let Ok(mut kept) = self.0[my_place()].0.try_write() {
+            *kept = value;
+        }
+    }
+}
+
 /// A share of a data map. The outer count belongs to one place, so taking a
 /// share writes to nothing that the other places use.
 pub(crate) type MapShare = Arc<Arc<DataMap>>;
@@ -52,6 +83,8 @@ pub(crate) type MapShare = Arc<Arc<DataMap>>;
 /// Every place has a lock and a share of its own. They all hold the same map.
 pub(crate) struct MapCell {
     places: Box<[Padded<RwLock<MapShare>>]>,
+    /// `true` while a [`MapGuard`] lives.
+    locked: AtomicBool,
 }
 
 impl MapCell {
@@ -62,6 +95,7 @@ impl MapCell {
             places: (0..PLACES)
                 .map(|_| Padded(RwLock::new(Arc::new(Arc::clone(&map)))))
                 .collect(),
+            locked: AtomicBool::new(false),
         }
     }
 
@@ -76,41 +110,112 @@ impl MapCell {
         f(&place.read().unwrap_or_else(|e| e.into_inner()))
     }
 
+    /// Waits until no [`MapGuard`] lives.
+    ///
+    /// This is for a caller that has a share of the map, and reads something
+    /// that the holder of the guard may write. The caller first stores that
+    /// it is there, and then calls this. The holder first locks the map, and
+    /// then looks who is there. All of these accesses are `SeqCst`. So the
+    /// holder sees the caller, or the caller waits for the holder.
+    #[inline]
+    pub(crate) fn wait_unlocked(&self) {
+        if self.locked.load(Ordering::SeqCst) {
+            self.with(|_| ());
+        }
+    }
+
     /// Locks the map for the caller alone.
     pub(crate) fn lock(&self) -> MapGuard<'_> {
         // Everyone takes the places in this order, so two callers cannot
         // wait for each other.
         let places = self.places.iter();
-        MapGuard(
-            places
-                .map(|p| p.0.write().unwrap_or_else(|e| e.into_inner()))
-                .collect(),
-        )
+        let places = places
+            .map(|p| p.0.write().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        self.locked.store(true, Ordering::SeqCst);
+        MapGuard {
+            places,
+            locked: &self.locked,
+        }
     }
 }
 
 /// The map, locked for the holder alone ([`MapCell::lock`]). Nobody else can
-/// take a share of it or read through it.
-pub(crate) struct MapGuard<'a>(Vec<RwLockWriteGuard<'a, MapShare>>);
+/// take a share of it. Who has a share already can wait for the guard with
+/// [`MapCell::wait_unlocked`].
+pub(crate) struct MapGuard<'a> {
+    places: Vec<RwLockWriteGuard<'a, MapShare>>,
+    locked: &'a AtomicBool,
+}
+
+impl Drop for MapGuard<'_> {
+    fn drop(&mut self) {
+        // The places are still locked here. So this cannot undo what the next
+        // guard stores.
+        self.locked.store(false, Ordering::SeqCst);
+    }
+}
 
 impl MapGuard<'_> {
     /// Installs `map` as the current map. Shares of the old one stay valid.
     pub(crate) fn replace(&mut self, map: DataMap) {
         let map = Arc::new(map);
-        for place in &mut self.0 {
+        for place in &mut self.places {
             **place = Arc::new(Arc::clone(&map));
         }
     }
 
     /// Takes a share of the map.
     pub(crate) fn share(&self) -> MapShare {
-        Arc::clone(&self.0[my_place()])
+        Arc::clone(&self.places[my_place()])
     }
 }
 
 impl Deref for MapGuard<'_> {
     type Target = DataMap;
     fn deref(&self) -> &DataMap {
-        &self.0[0]
+        &self.places[0]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::layout::V09;
+    use std::time::Duration;
+
+    /// Who has a share of the map waits while another thread has the map
+    /// locked, and sees what that thread did. Afterwards nobody waits.
+    #[test]
+    fn a_share_holder_waits_for_the_guard() {
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(1 << 16).unwrap();
+        let map = crate::os::map_data(file, 1 << 16, false, V09.format, false).unwrap();
+        let cell = MapCell::new(map);
+        cell.wait_unlocked();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let guard = cell.lock();
+            let waiter = s.spawn(|| {
+                cell.wait_unlocked();
+                assert!(done.load(Ordering::SeqCst), "did not wait");
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            done.store(true, Ordering::SeqCst);
+            drop(guard);
+            waiter.join().unwrap();
+        });
+        assert!(!cell.locked.load(Ordering::SeqCst));
+        cell.wait_unlocked();
+    }
+
+    /// A kept value is handed out once.
+    #[test]
+    fn a_spare_is_taken_once() {
+        let spares = Spares::<Vec<u8>>::new();
+        assert!(spares.take().is_empty());
+        spares.put(vec![1]);
+        assert_eq!(spares.take(), [1]);
+        assert!(spares.take().is_empty());
     }
 }
