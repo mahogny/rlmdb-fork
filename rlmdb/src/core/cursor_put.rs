@@ -143,6 +143,17 @@ pub(crate) struct NodeVal<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
+/// What to do with a sub-page that another duplicate is put into, see
+/// [`RwTxn::subpage_step`].
+enum SubpageStep {
+    /// The item fits. The sub-page is changed in place.
+    Fits,
+    /// The sub-page is built again, larger by this many bytes.
+    Grow(usize),
+    /// The current item is deleted, and the new one is inserted.
+    Replace,
+}
+
 /// What the DUPSORT stage decided. The variants are the `goto` targets of
 /// C.
 enum DupStep {
@@ -648,6 +659,8 @@ impl<'env> RwTxn<'env> {
             };
             let ord = if self.appends_in_place(mc) {
                 self.seek_last(mc, db, cmp, order)?
+            } else if self.is_on_subpage(mc) {
+                self.seek_last_dup(mc, db.pad as usize, order)?
             } else {
                 self.read_op(mc, |txn, c, mx| {
                     cursor_last_for_append(txn, c, mx).map(|kv| order(kv.map(|kv| kv.key)))
@@ -662,6 +675,8 @@ impl<'env> RwTxn<'env> {
             false
         } else if self.seeks_in_place(mc) {
             self.seek_key(mc, db, cmp, key)?
+        } else if self.is_on_subpage(mc) {
+            self.seek_dup(mc, cmp, db.pad as usize, key)?
         } else {
             let dcmp = if self.cur(mc).is_sub() {
                 None
@@ -1095,6 +1110,59 @@ impl<'env> RwTxn<'env> {
         step
     }
 
+    /// What a put of an item of `size` bytes does with the sub-page `fp` of
+    /// the current node.
+    fn subpage_step(&self, mc: CRef, fp: &[u8], size: usize, flags: u32) -> Result<SubpageStep> {
+        let l = self.layout();
+        // A damaged node can be shorter than the header of a sub-page.
+        // MDB_CURRENT gets here without the check that a search makes.
+        if fp.len() < l.page_hdr {
+            return Err(corrupted());
+        }
+        if flags == MDB_CURRENT {
+            // C writes the new item in place. If it does not fit, C splits
+            // the sub-page as if it were a page, which leaks pages and
+            // loses the item. Do what lmdb.h promises instead: delete the
+            // old item, then insert (KNOWN_C_BUGS.md row 15).
+            return Ok(if self.current_dup_fits(mc, fp, size) {
+                SubpageStep::Fits
+            } else {
+                SubpageStep::Replace
+            });
+        }
+        let left = page_ops::size_left(l, fp);
+        if u32::from(self.db_of(mc).flags) & MDB_DUPFIXED != 0 {
+            let pad = usize::from(page_ops::pad(l, fp));
+            return Ok(if left < pad {
+                SubpageStep::Grow(pad * 4) // space for 4 more
+            } else {
+                SubpageStep::Fits
+            });
+        }
+        // If there's enough space, just use it, else grow by whatever we
+        // need. C builds the page anew also if it grows by nothing.
+        Ok(SubpageStep::Grow(
+            even(NODE_SIZE + 2 + size).saturating_sub(left),
+        ))
+    }
+
+    /// Prepares the sub-page of node `ki` of the leaf for a put into it, in
+    /// place.
+    fn use_subpage(&mut self, mc: CRef, ki: usize, flags: &mut u32) -> Result<DupStep> {
+        let l = self.layout();
+        let leaf_pgno = self.cur(mc).pg_top();
+        let page = self.top_page_mut(mc)?;
+        let range = page_ops::node_data_range(l, page, ki).ok_or_else(corrupted)?;
+        let sp = &mut page[range];
+        page_ops::set_flags(l, sp, page_ops::flags(l, sp) | l.subpage_dirty());
+        page_ops::set_pgno(sp, leaf_pgno);
+        let x = self.cur_mut(CRef::sub(mc.slot));
+        x.pg[0] = SUBPAGE;
+        x.subp = true;
+        *flags |= u32::from(F_DUPDATA);
+        Ok(DupStep::PutSub)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dup_prepare0(
         &mut self,
@@ -1152,7 +1220,22 @@ impl<'env> RwTxn<'env> {
                     olddata.extend_from_slice(self.core.overflow_data(pgno, n.data_size())?);
                     Some(pgno)
                 } else {
-                    olddata.extend_from_slice(n.inline_data().ok_or_else(corrupted)?);
+                    let data = n.inline_data().ok_or_else(corrupted)?;
+                    match n.flags() & (F_DUPDATA | F_SUBDATA) {
+                        // The data is a sub-page. It is copied only if it
+                        // must grow.
+                        F_DUPDATA => match self.subpage_step(mc, data, item.size, *flags)? {
+                            SubpageStep::Replace => return Ok(DupStep::Replace),
+                            SubpageStep::Fits => return self.use_subpage(mc, ki, flags),
+                            SubpageStep::Grow(by) => {
+                                offset = by;
+                                olddata.extend_from_slice(data);
+                            }
+                        },
+                        // A sub-DB, whose record is not needed here.
+                        f if f & F_DUPDATA != 0 => {}
+                        _ => olddata.extend_from_slice(data),
+                    }
                     None
                 };
                 // The node is written again with the key of the caller. A
@@ -1228,50 +1311,7 @@ impl<'env> RwTxn<'env> {
                 *flags |= u32::from(F_DUPDATA | F_SUBDATA);
                 return Ok(DupStep::PutSub);
             } else {
-                // Data is on sub-page. A damaged node can be shorter than the
-                // header of one. MDB_CURRENT gets here without the check
-                // that a search makes.
-                if olddata.len() < l.page_hdr {
-                    return Err(corrupted());
-                }
-                let mut fits = *flags == MDB_CURRENT;
-                if fits && !self.current_dup_fits(mc, olddata, item.size) {
-                    // C writes the new item in place. If it does not fit,
-                    // C splits the sub-page as if it were a page, which
-                    // leaks pages and loses the item. Do what lmdb.h
-                    // promises instead: delete the old item, then insert
-                    // (KNOWN_C_BUGS.md row 15).
-                    return Ok(DupStep::Replace);
-                }
-                if !fits {
-                    if !dupfixed {
-                        let left = page_ops::size_left(l, olddata);
-                        offset = even(NODE_SIZE + 2 + item.size);
-                        // If there's enough space, just use it, else grow
-                        // by whatever we need.
-                        offset = offset.saturating_sub(left);
-                    } else {
-                        offset = usize::from(page_ops::pad(l, olddata));
-                        if page_ops::size_left(l, olddata) < offset {
-                            offset *= 4; // space for 4 more
-                        } else {
-                            // Big enough MDB_DUPFIXED sub-page.
-                            fits = true;
-                        }
-                    }
-                }
-                if fits {
-                    let page = self.top_page_mut(mc)?;
-                    let range = page_ops::node_data_range(l, page, ki).ok_or_else(corrupted)?;
-                    let sp = &mut page[range];
-                    page_ops::set_flags(l, sp, page_ops::flags(l, sp) | l.subpage_dirty());
-                    page_ops::set_pgno(sp, leaf_pgno);
-                    let x = &mut self.cur_mut(CRef::sub(mc.slot));
-                    x.pg[0] = SUBPAGE;
-                    x.subp = true;
-                    *flags |= u32::from(F_DUPDATA);
-                    return Ok(DupStep::PutSub);
-                }
+                // Data is on a sub-page that must grow.
                 xsize = olddata.len() + offset;
                 if NODE_SIZE + ksize + xsize > nodemax {
                     to_subdb = true;
@@ -1502,11 +1542,14 @@ impl<'env> RwTxn<'env> {
             };
             let mp = self.cur(mc).pg[i];
             for s in 0..self.w.cursors.len() {
+                if s == mc.slot || !self.w.cursors.is_tracked(s) {
+                    continue;
+                }
                 let Some(m2) = self.w.cursors.peer(s, dbi, false) else {
                     continue;
                 };
                 let w2 = self.cur(m2);
-                if m2 == mc || w2.snum < snum || !w2.is_init() {
+                if w2.snum < snum || !w2.is_init() {
                     continue;
                 }
                 if w2.pg[i] == mp && w2.ki[i] == mc_ki {

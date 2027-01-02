@@ -237,7 +237,11 @@ fn writes_key(
     }
 }
 
-/// The arguments that `op` reads: the key and the data, if it reads them.
+/// The key and the data that an operation reads. Each is `None` if the
+/// operation does not read it.
+type ReadArgs<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
+/// The arguments that `op` reads.
 ///
 /// A NULL `data` gives `EINVAL` if `op` needs a `data` argument. Some
 /// operations need it only to store their result.
@@ -251,7 +255,7 @@ unsafe fn read_args<'a>(
     op: CursorOp,
     key: *const MDB_val,
     data: *const MDB_val,
-) -> Result<(Option<&'a [u8]>, Option<&'a [u8]>), c_int> {
+) -> Result<ReadArgs<'a>, c_int> {
     match op {
         // SAFETY: per this function's contract.
         CursorOp::Set | CursorOp::SetKey | CursorOp::SetRange => Ok((unsafe { input(key) }?, None)),

@@ -120,13 +120,15 @@
 //! Only on a node with duplicates is the sub-cursor set up as the read
 //! path does it, with a read operation on the sub-cursor alone.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::cmp::Ordering;
+use std::sync::atomic::{self, AtomicU64};
 
 use crate::cmp::Comparator;
 use crate::consts::*;
 use crate::core::cursor::{
-    corrupted, cursor_first, cursor_last, empty_page, enter_subpage, node_read, search_page,
-    single_neighbour_on_page, step_on_page, Cursor, Walk, C_DEL, C_EOF, C_INITIALIZED, C_SUB,
+    cmp_at, corrupted, cursor_first, cursor_last, empty_page, enter_subpage, node_read,
+    search_page, single_neighbour_on_page, step_on_page, Cursor, Walk, C_DEL, C_EOF, C_INITIALIZED,
+    C_SUB,
 };
 use crate::core::dbi::{TxnDb, DB_DIRTY, DB_DUPDATA, DB_USRVALID, DB_VALID};
 use crate::core::dirty::PageSlot;
@@ -394,7 +396,7 @@ impl Default for Arena {
 /// 64 bits do not wrap. 0 is never handed out.
 fn next_arena_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+    NEXT.fetch_add(1, atomic::Ordering::Relaxed)
 }
 
 /// The `mx_dbflag` of every sub-cursor, as `mdb_xcursor_init1` sets it.
@@ -1404,6 +1406,131 @@ impl<'env> RwTxn<'env> {
         !mc.sub && matches!(self.cur(mc).db, DbRef::Txn(_))
     }
 
+    /// Whether `mc` is a positioned sub-cursor on a sub-page. Then
+    /// [`RwTxn::seek_dup`] and [`RwTxn::seek_last_dup`] can position it on
+    /// its own stack.
+    #[inline]
+    pub(crate) fn is_on_subpage(&self, mc: CRef) -> bool {
+        let w = self.cur(mc);
+        mc.sub && w.subp && w.is_init() && w.snum == 1 && w.top == 0
+    }
+
+    /// The sub-page that `mc` is on, see [`RwTxn::is_on_subpage`], and the
+    /// state of `mc`. As in [`load_read`], the page is an empty one if the
+    /// main cursor is not on a node with a sub-page.
+    #[inline]
+    fn subpage_and_cursor(&mut self, mc: CRef) -> Result<(PageRef<'_>, &mut WCursor)> {
+        let core = &self.core;
+        let sp = subpage_of(core, &self.w.cursors, mc.slot)?
+            .unwrap_or_else(|| PageRef::from_parts(empty_page(), core.layout));
+        Ok((sp, self.w.cursors.cur_mut(mc)))
+    }
+
+    /// `mdb_cursor_set` with `MDB_SET` for a cursor that
+    /// [`RwTxn::is_on_subpage`]. `ksize` is the size of `P_LEAF2` keys.
+    /// Returns whether `key` was found.
+    ///
+    /// These are the steps that `cursor_set` takes for a positioned cursor
+    /// on a tree of one page, in the same order. So the cursor ends up in
+    /// the same state, also when a step fails. Building the read cursor and
+    /// storing it back is saved.
+    pub(crate) fn seek_dup(
+        &mut self,
+        mc: CRef,
+        cmp: Comparator,
+        ksize: usize,
+        key: &[u8],
+    ) -> Result<bool> {
+        if key.is_empty() {
+            return Err(MdbError::BadValSize.into());
+        }
+        let (sp, w) = self.subpage_and_cursor(mc)?;
+        let nkeys = sp.num_keys();
+        if nkeys == 0 {
+            w.ki[0] = 0;
+            return Ok(false);
+        }
+        match cmp_at(cmp, key, sp, ksize, 0)? {
+            Ordering::Equal => w.ki[0] = 0,
+            // The tree has no other page where a smaller key could be.
+            Ordering::Less => {
+                w.ki[0] = 0;
+                return Ok(false);
+            }
+            Ordering::Greater => {
+                let last = match nkeys {
+                    1 => Ordering::Greater,
+                    _ => cmp_at(cmp, key, sp, ksize, nkeys - 1)?,
+                };
+                match last {
+                    Ordering::Equal => w.ki[0] = (nkeys - 1) as u16,
+                    Ordering::Greater => {
+                        w.ki[0] = nkeys as u16;
+                        return Ok(false);
+                    }
+                    Ordering::Less => {
+                        let ki = w.ki_top();
+                        if ki >= nkeys || cmp_at(cmp, key, sp, ksize, ki)? != Ordering::Equal {
+                            w.flags &= !C_EOF;
+                            let (i, _, exact) = search_page(sp, cmp, ksize, key)?;
+                            w.ki[0] = i as u16;
+                            if !exact {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        w.flags |= C_INITIALIZED;
+        w.flags &= !C_EOF;
+        // `cursor_set` reads the item, for its checks.
+        let ki = w.ki_top();
+        let item = if sp.is_leaf2() {
+            sp.leaf2_key(ki, ksize)
+        } else {
+            sp.node(ki)
+                .filter(|n| !n.is_dupdata())
+                .and_then(|n| n.key())
+        };
+        item.ok_or_else(corrupted)?;
+        Ok(true)
+    }
+
+    /// [`RwTxn::seek_last`] for a cursor that [`RwTxn::is_on_subpage`].
+    /// `ksize` is the size of `P_LEAF2` keys.
+    pub(crate) fn seek_last_dup<R>(
+        &mut self,
+        mc: CRef,
+        ksize: usize,
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R> {
+        let (sp, w) = self.subpage_and_cursor(mc)?;
+        // See `cursor_last_for_append`.
+        w.flags &= !C_DEL;
+        let nkeys = sp.num_keys();
+        if nkeys == 0 && !sp.is_leaf() {
+            return Err(corrupted());
+        }
+        // An empty page gives 0xffff, one before the first slot.
+        w.ki[0] = (nkeys as u16).wrapping_sub(1);
+        w.flags |= C_INITIALIZED | C_EOF;
+        if nkeys == 0 {
+            return Ok(f(None));
+        }
+        let ki = w.ki_top();
+        let item = if !sp.is_leaf() {
+            None
+        } else if sp.is_leaf2() {
+            sp.leaf2_key(ki, ksize)
+        } else {
+            sp.node(ki)
+                .filter(|n| !n.is_dupdata())
+                .and_then(|n| n.key())
+        };
+        item.map(|last| f(Some(last))).ok_or_else(corrupted)
+    }
+
     /// The `reset_sub` that `cursor_set` and `cursor_last` begin with, for
     /// a cursor that [`RwTxn::seeks_in_place`]. Afterwards the sub-cursor
     /// is no longer on an item. The read path stores the rest of the state
@@ -1988,7 +2115,7 @@ impl<'env> RwTxn<'env> {
             return;
         };
         for s in 0..self.w.cursors.len() {
-            if s == mc.slot {
+            if s == mc.slot || !self.w.cursors.is_tracked(s) {
                 continue;
             }
             let Some(m2) = self.w.cursors.peer(s, dbi, false) else {
@@ -2135,6 +2262,112 @@ mod tests {
         same_slots(txn, a, b);
         txn.close_slot(a);
         txn.close_slot(b);
+    }
+
+    /// Puts two cursors on `key` and then positions their sub-cursors, one
+    /// on its own stack and one through the read path. It does so for
+    /// `MDB_SET` on each of `probes`, from every index the sub-cursor can
+    /// have, and for the last duplicate. Checks that the results and the
+    /// cursor states agree. Returns how many positions were compared.
+    fn check_dups(txn: &mut RwTxn<'_>, dbi: usize, key: &[u8], probes: &[Vec<u8>]) -> usize {
+        txn.core.fresh_dbi(Dbi(dbi as u32), DB_USRVALID).unwrap();
+        let (a, b) = (txn.open_slot(dbi, false), txn.open_slot(dbi, false));
+        let (rec, cmp) = (txn.db_of(CRef::main(a)), txn.cmp_of(CRef::main(a)));
+        for s in [a, b] {
+            // A damaged sub-page can fail here, with the sub-cursor on it.
+            let _ = txn.seek_key(CRef::main(s), &rec, cmp, key);
+        }
+        let (xa, xb) = (CRef::sub(a), CRef::sub(b));
+        let mut compared = 0;
+        if txn.is_on_subpage(xa) {
+            let (xdb, xcmp) = (txn.db_of(xa), txn.cmp_of(xa));
+            let ksize = xdb.pad as usize;
+            let start = txn.cur(xa).clone();
+            for ki in 0..5 {
+                for flags in [0, C_EOF, C_DEL, C_EOF | C_DEL] {
+                    for probe in probes.iter().map(Some).chain([None]) {
+                        for x in [xa, xb] {
+                            *txn.cur_mut(x) = start.clone();
+                            txn.cur_mut(x).ki[0] = ki;
+                            txn.cur_mut(x).flags |= flags;
+                        }
+                        let (got, want) = match probe {
+                            Some(probe) => {
+                                let got = txn.seek_dup(xa, xcmp, ksize, probe);
+                                let want = txn.read_op(xb, |t, c, mx| {
+                                    cursor_set(t, c, mx, None, probe, None, CursorOp::Set, true)
+                                        .map(|_| ())
+                                });
+                                let want = match want {
+                                    Ok(()) => Ok(true),
+                                    Err(e) if e.not_found() => Ok(false),
+                                    Err(e) => Err(e.to_err_code()),
+                                };
+                                (
+                                    got.map(|f| (f, None)).map_err(|e| e.to_err_code()),
+                                    want.map(|f| (f, None)),
+                                )
+                            }
+                            None => (
+                                txn.seek_last_dup(xa, ksize, |k| (true, k.map(<[u8]>::to_vec)))
+                                    .map_err(|e| e.to_err_code()),
+                                txn.read_op(xb, |t, c, mx| {
+                                    cursor_last_for_append(t, c, mx)
+                                        .map(|kv| (true, kv.map(|kv| kv.key.to_vec())))
+                                })
+                                .map_err(|e| e.to_err_code()),
+                            ),
+                        };
+                        assert_eq!(got, want, "index {ki}, flags {flags}");
+                        same_slots(txn, a, b);
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        txn.close_slot(a);
+        txn.close_slot(b);
+        compared
+    }
+
+    /// Items below, at, between and above those that `put_dups` stores.
+    fn dup_probes() -> Vec<Vec<u8>> {
+        let mut p = vec![Vec::new(), vec![0], vec![0xff; 100]];
+        for d in 0..4u32 {
+            for fill in *b"avz" {
+                let mut v = vec![fill; 100];
+                v[..4].copy_from_slice(&d.to_be_bytes());
+                p.push(v);
+            }
+        }
+        p
+    }
+
+    #[test]
+    fn positioning_on_a_sub_page_matches_the_read_path() {
+        for format in [Format::V09, Format::V10] {
+            for fixed in [DatabaseFlags::empty(), DatabaseFlags::DUP_FIXED] {
+                let dir = tempfile::tempdir().unwrap();
+                let env = Environment::builder()
+                    .map_size(64 << 20)
+                    .max_dbs(2)
+                    .flags(EnvironmentFlags::NO_SYNC)
+                    .format(format)
+                    .open(dir.path())
+                    .unwrap();
+                let mut txn = env.begin_rw_txn().unwrap();
+                let flags = DatabaseFlags::DUP_SORT | DatabaseFlags::CREATE | fixed;
+                let db = txn.create_db(Some("dups"), flags).unwrap();
+                for i in 0..3 {
+                    put_dups(&mut txn, db, i, b"v");
+                }
+                // One item, two items and a sub-DB or three items.
+                let compared: usize = (0..3)
+                    .map(|i| check_dups(&mut txn, db.0 as usize, &key(2 * i), &dup_probes()))
+                    .sum();
+                assert!(compared >= 300, "{compared}");
+            }
+        }
     }
 
     fn probes() -> Vec<Vec<u8>> {
@@ -2358,6 +2591,7 @@ mod tests {
             damage(l, &mut leaf[range]);
             txn.close_slot(a);
             check(&mut txn, dbi, &key(2));
+            check_dups(&mut txn, dbi, &key(2), &dup_probes());
         }
     }
 
