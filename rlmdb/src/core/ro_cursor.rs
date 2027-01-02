@@ -27,6 +27,7 @@ use crate::core::cursor::{
 use crate::core::dbi::{Dbi, TxnDb, DB_VALID};
 use crate::core::txn::TxnCore;
 use crate::error::{Error, MdbError, Result};
+use crate::flags::DatabaseFlags;
 
 /// Cursor operations (`MDB_cursor_op`), with the C enum values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -185,6 +186,12 @@ impl<'txn> RoCursor<'txn> {
     /// The database this cursor reads (`mdb_cursor_dbi`).
     pub fn dbi(&self) -> Dbi {
         self.dbi
+    }
+
+    /// The persistent flags of that database, as it was when the cursor was
+    /// made (`mdb_dbi_flags`).
+    pub fn db_flags(&self) -> DatabaseFlags {
+        DatabaseFlags::from_bits_retain(u32::from(self.mc.db.flags) & PERSISTENT_FLAGS)
     }
 
     /// `true` once the cursor has been positioned (C's `C_INITIALIZED`).

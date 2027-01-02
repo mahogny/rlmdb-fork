@@ -46,6 +46,7 @@
 
 use rlmdb::{Dbi, Environment, InactiveTxn, PreparedTxn, RoCursor, RoTxn, RwTxn, Transaction};
 use std::cell::UnsafeCell;
+use std::ffi::c_uint;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 
@@ -197,6 +198,11 @@ impl ErasedRoCursor {
             rlmdb::CursorOp::Prev => self.cursor.prev(),
             _ => self.cursor.get(key, data, op),
         }
+    }
+
+    /// The persistent flags of the cursor's database.
+    pub(crate) fn db_flags(&self) -> c_uint {
+        self.cursor.db_flags().bits()
     }
 
     /// `mdb_cursor_count`.

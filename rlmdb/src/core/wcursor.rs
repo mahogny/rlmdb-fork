@@ -204,12 +204,13 @@ impl WCursor {
     /// are large, and building one and moving it into its arena slot was
     /// a measurable part of every `mdb_put`.
     ///
-    /// The slot hints are left as they are, because they are checked
-    /// before use.
+    /// As in C, only the first page of the stack is cleared. Nothing reads
+    /// one at or above `snum`. The slot hints are left as they are, because
+    /// they are checked before use.
     fn reset(&mut self, dbi: usize, db: DbRef, flags: u8) {
         self.dbi = dbi;
         self.db = db;
-        self.pg.fill(P_INVALID);
+        self.pg[0] = P_INVALID;
         self.ki.fill(0);
         self.snum = 0;
         self.top = 0;
@@ -543,6 +544,7 @@ impl Arena {
     }
 
     /// Frees a slot (`mdb_cursor_close`, or the end of a temporary cursor).
+    #[inline(always)]
     pub(crate) fn release(&mut self, slot: usize) {
         if let Some(s) = self.slots.get_mut(slot) {
             if s.live {
@@ -571,17 +573,20 @@ impl Arena {
     }
 
     /// The slot, if it is live.
+    #[inline]
     pub(crate) fn slot(&self, i: usize) -> Option<&Slot> {
         self.slots.get(i).filter(|s| s.live)
     }
 
     /// Mutable access to a live slot.
+    #[inline]
     pub(crate) fn slot_mut(&mut self, i: usize) -> Option<&mut Slot> {
         self.slots.get_mut(i).filter(|s| s.live)
     }
 
     /// The cursor `c`. Panics on a dangling `CRef`, which would be a bug in
     /// the write path. Ids from users are validated before use.
+    #[inline(always)]
     pub(crate) fn cur(&self, c: CRef) -> &WCursor {
         let s = &self.slots[c.slot];
         if c.sub {
@@ -592,6 +597,7 @@ impl Arena {
     }
 
     /// Mutable access to the cursor `c`.
+    #[inline(always)]
     pub(crate) fn cur_mut(&mut self, c: CRef) -> &mut WCursor {
         let s = &mut self.slots[c.slot];
         if c.sub {
@@ -604,14 +610,23 @@ impl Arena {
     /// The sub-cursor of slot `slot`, for its record (`mc_db` of a
     /// sub-cursor). Panics if there is none, which would be a bug in the
     /// write path, because only sub-cursors refer to it.
+    #[inline]
     fn sub_record(&self, slot: usize) -> &XState {
         self.slots[slot].x.as_ref().expect("sub-cursor record")
+    }
+
+    /// Whether slot `i` is in C's `mt_cursors`. A fixup loop can ask this
+    /// first, because most slots are not.
+    #[inline(always)]
+    pub(crate) fn is_tracked(&self, i: usize) -> bool {
+        self.slots.get(i).is_some_and(|s| s.tracked)
     }
 
     /// For a fixup loop over `mt_cursors[dbi]`: returns the cursor of
     /// tracked slot `i` to adjust (`m3`), if slot `i` is tracked on `dbi`.
     /// With `sub` the loop runs on behalf of a cursor with `C_SUB`, and
     /// the result is the sub-cursor of the slot.
+    #[inline]
     pub(crate) fn peer(&self, i: usize, dbi: usize, sub: bool) -> Option<CRef> {
         let s = self.slot(i)?;
         if !s.tracked || s.main.dbi != dbi {
@@ -1085,16 +1100,19 @@ impl<'env> RwTxn<'env> {
     // --- cursor state --------------------------------------------------------
 
     /// The state of cursor `c`.
+    #[inline(always)]
     pub(crate) fn cur(&self, c: CRef) -> &WCursor {
         self.w.cursors.cur(c)
     }
 
     /// Mutable state of cursor `c`.
+    #[inline(always)]
     pub(crate) fn cur_mut(&mut self, c: CRef) -> &mut WCursor {
         self.w.cursors.cur_mut(c)
     }
 
     /// `*mc->mc_db` (a copy).
+    #[inline(always)]
     pub(crate) fn db_of(&self, c: CRef) -> Db {
         match self.cur(c).db {
             DbRef::Txn(dbi) => self.core.dbs.borrow()[dbi].db,
@@ -1103,6 +1121,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// `mc->mc_db`, for updating the record.
+    #[inline(always)]
     pub(crate) fn db_mut(&mut self, c: CRef) -> &mut Db {
         match self.cur(c).db {
             DbRef::Txn(dbi) => &mut self.core.dbs.get_mut()[dbi].db,
@@ -1119,6 +1138,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// `mc->mc_dbx->md_cmp`.
+    #[inline(always)]
     pub(crate) fn cmp_of(&self, c: CRef) -> Comparator {
         match self.cur(c).db {
             DbRef::Txn(dbi) => self.core.dbs.borrow()[dbi].key_cmp,
@@ -1127,11 +1147,13 @@ impl<'env> RwTxn<'env> {
     }
 
     /// `mc->mc_dbx->md_dcmp` of a main cursor.
+    #[inline]
     pub(crate) fn dcmp_of(&self, c: CRef) -> Option<Comparator> {
         self.core.dbs.borrow()[self.cur(c).dbi].dup_cmp
     }
 
     /// `*mc->mc_dbflag`.
+    #[inline]
     pub(crate) fn dbflag(&self, c: CRef) -> u8 {
         if c.sub {
             self.w
@@ -1145,6 +1167,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// `*mc->mc_dbflag |= bits` for a main cursor.
+    #[inline]
     pub(crate) fn set_dbflag(&mut self, c: CRef, bits: u8) {
         if !c.sub {
             let dbi = self.cur(c).dbi;
@@ -1161,6 +1184,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// Frees a cursor slot.
+    #[inline(always)]
     pub(crate) fn close_slot(&mut self, slot: usize) {
         self.w.cursors.release(slot);
     }
@@ -1219,6 +1243,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// Identity of the page of `c` at `level` (`mc->mc_pg[level]`).
+    #[inline]
     pub(crate) fn page_id(&self, c: CRef, level: usize) -> PageId {
         let w = self.cur(c);
         if level == 0 && w.subp {
@@ -1238,6 +1263,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// The page of `c` at `level`, for reading.
+    #[inline(always)]
     pub(crate) fn page_of(&self, c: CRef, level: usize) -> Result<PageRef<'_>> {
         let w = self.cur(c);
         if level == 0 && w.subp {
@@ -1247,6 +1273,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// The top page of `c` (`mc->mc_pg[mc->mc_top]`), for reading.
+    #[inline(always)]
     pub(crate) fn top_page(&self, c: CRef) -> Result<PageRef<'_>> {
         self.page_of(c, self.cur(c).top)
     }
@@ -1254,6 +1281,7 @@ impl<'env> RwTxn<'env> {
     /// The bytes of the page of `c` at `level`, for writing. The page must
     /// be dirty, that is, touched. A sub-page is written inside its dirty
     /// leaf. The slot of the page is stored back into the cursor.
+    #[inline(always)]
     pub(crate) fn page_mut_of(&mut self, c: CRef, level: usize) -> Result<&mut [u8]> {
         let ps = self.psize();
         let l = self.layout();
@@ -1295,6 +1323,7 @@ impl<'env> RwTxn<'env> {
     }
 
     /// The top page of `c`, for writing.
+    #[inline(always)]
     pub(crate) fn top_page_mut(&mut self, c: CRef) -> Result<&mut [u8]> {
         let top = self.cur(c).top;
         self.page_mut_of(c, top)
@@ -1379,6 +1408,7 @@ impl<'env> RwTxn<'env> {
     /// a cursor that [`RwTxn::seeks_in_place`]. Afterwards the sub-cursor
     /// is no longer on an item. The read path stores the rest of the state
     /// of such a sub-cursor back unchanged.
+    #[inline]
     fn reset_sub_in_place(&mut self, mc: CRef) {
         if let Some(x) = self.w.cursors.slot_mut(mc.slot).and_then(|s| s.x.as_mut()) {
             x.c.flags &= !(C_INITIALIZED | C_EOF);
@@ -1779,8 +1809,10 @@ impl<'env> RwTxn<'env> {
             rc?;
             self.set_dbflag(mc, DB_DIRTY);
         }
-        let snum = self.cur(mc).snum;
-        self.cur_mut(mc).top = 0;
+        let l = self.layout();
+        let w = self.w.cursors.cur_mut(mc);
+        let snum = w.snum;
+        w.top = 0;
         if snum > 0 {
             // Most of the time every page on the stack is already dirty in
             // the list of this transaction, and the slots of the cursor
@@ -1790,9 +1822,7 @@ impl<'env> RwTxn<'env> {
             // general path. The levels before it are exactly those for
             // which `touch_needed` would have found nothing to do.
             let first = {
-                let l = self.layout();
                 let dirty = &self.core.writes.dirty;
-                let w = self.w.cursors.cur(mc);
                 let n = snum.min(CURSOR_STACK);
                 (0..n)
                     .find(|&level| {
@@ -1804,6 +1834,10 @@ impl<'env> RwTxn<'env> {
                     })
                     .unwrap_or(snum)
             };
+            w.top = snum - 1;
+            if first == snum {
+                return Ok(());
+            }
             let mut rc = Ok(());
             for level in first..snum {
                 // `page_touch` with `mc_top` at each level in turn. The

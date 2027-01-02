@@ -690,7 +690,7 @@ impl<'env> RwTxn<'env> {
                 loop {
                     freecnt = self.w.free_pgs.len();
                     let size = (freecnt + 1) * 8;
-                    self.put_at(mc, &key, PutData::reserve(size), MDB_RESERVE)?;
+                    self.put_at(mc, &key, &PutData::reserve(size), MDB_RESERVE)?;
                     // Retry if free_pgs grew during the put.
                     if freecnt >= self.w.free_pgs.len() {
                         break;
@@ -747,7 +747,7 @@ impl<'env> RwTxn<'env> {
             self.put_at(
                 mc,
                 &head_id.to_ne_bytes(),
-                PutData::reserve(size),
+                &PutData::reserve(size),
                 MDB_RESERVE,
             )?;
             // The IDL is initially empty. C zeroes the count, or all of
@@ -791,7 +791,7 @@ impl<'env> RwTxn<'env> {
             // The record holds the `len` lowest remaining page numbers.
             let mut ids = self.take_scratch();
             Idl::encode_append(&mop[mop_len - len..mop_len], &mut ids);
-            let rc = self.put_at(mc, &id.to_ne_bytes(), PutData::bytes(&ids), MDB_CURRENT);
+            let rc = self.put_at(mc, &id.to_ne_bytes(), &PutData::bytes(&ids), MDB_CURRENT);
             self.give_scratch(ids);
             rc?;
             mop_len -= len;
@@ -841,7 +841,7 @@ impl RwTxn<'_> {
         while end > 0 {
             let len = end.min(maxfree);
             let size = (len + 1) * 8;
-            self.put_at(mc, &id.to_ne_bytes(), PutData::reserve(size), MDB_RESERVE)?;
+            self.put_at(mc, &id.to_ne_bytes(), &PutData::reserve(size), MDB_RESERVE)?;
             let loc = self.data_loc(mc)?;
             let ids = std::mem::take(&mut self.w.free_pgs);
             let part = &ids.as_slice()[end - len..end];

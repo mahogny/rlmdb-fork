@@ -660,7 +660,7 @@ impl<'env> RwTxn<'env> {
                     cdst,
                     j,
                     key,
-                    data,
+                    data.as_ref(),
                     srcnode.child_pgno(),
                     u32::from(srcnode.flags()),
                 )?;
@@ -821,7 +821,7 @@ impl<'env> RwTxn<'env> {
         let dval = data
             .as_ref()
             .map(|(size, bytes)| NodeVal { size: *size, bytes });
-        self.node_add(cdst, dst_ki, &key, dval, srcpg, flags)?;
+        self.node_add(cdst, dst_ki, &key, dval.as_ref(), srcpg, flags)?;
         // Delete the node from the source page.
         self.node_del(csrc, key.len())?;
 

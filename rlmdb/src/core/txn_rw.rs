@@ -1011,7 +1011,7 @@ impl<'env> RwTxn<'env> {
         self.put_at(
             mc,
             name,
-            PutData::bytes(&db.to_bytes()),
+            &PutData::bytes(&db.to_bytes()),
             u32::from(crate::format::node::F_SUBDATA),
         )?;
         Ok((db, DB_NEW | DB_VALID | DB_USRVALID | DB_DIRTY))
@@ -1120,7 +1120,7 @@ impl<'env> RwTxn<'env> {
         if flags.bits() & MDB_RESERVE != 0 {
             return Err(Error::einval());
         }
-        self.mdb_put(db, key, PutData::bytes(data), flags.bits())
+        self.mdb_put(db, key, &PutData::bytes(data), flags.bits())
             .map(|_| ())
     }
 
@@ -1138,7 +1138,7 @@ impl<'env> RwTxn<'env> {
         len: usize,
         flags: WriteFlags,
     ) -> Result<&mut [u8]> {
-        let loc = self.mdb_put(db, key, PutData::reserve(len), flags.bits() | MDB_RESERVE)?;
+        let loc = self.mdb_put(db, key, &PutData::reserve(len), flags.bits() | MDB_RESERVE)?;
         let loc = loc.ok_or_else(|| Error::from(MdbError::Corrupted))?;
         self.loc_mut(loc)
     }
@@ -1149,7 +1149,7 @@ impl<'env> RwTxn<'env> {
         &mut self,
         db: Dbi,
         key: &[u8],
-        data: PutData<'_>,
+        data: &PutData<'_>,
         flags: u32,
     ) -> Result<Option<DataLoc>> {
         self.core.check_dbi(db, DB_USRVALID)?;
@@ -1424,7 +1424,7 @@ impl<'env> RwTxn<'env> {
             return Err(Error::einval());
         }
         let slot = self.cursor_slot(id)?;
-        self.cursor_put_checked(slot, key, PutData::bytes(data), flags.bits())
+        self.cursor_put_checked(slot, key, &PutData::bytes(data), flags.bits())
             .map(|_| ())
     }
 
@@ -1441,7 +1441,12 @@ impl<'env> RwTxn<'env> {
         }
         let slot = self.cursor_slot(id)?;
         check_reserve(self.db_of(CRef::main(slot)).flags, MDB_RESERVE)?;
-        self.cursor_put_checked(slot, key, PutData::reserve(len), flags.bits() | MDB_RESERVE)?;
+        self.cursor_put_checked(
+            slot,
+            key,
+            &PutData::reserve(len),
+            flags.bits() | MDB_RESERVE,
+        )?;
         let loc = self.reserved(CRef::main(slot), len)?;
         self.loc_mut(loc)
     }
@@ -1466,7 +1471,7 @@ impl<'env> RwTxn<'env> {
         self.cursor_put_checked(
             slot,
             key,
-            PutData::multiple(items, size, count),
+            &PutData::multiple(items, size, count),
             flags.bits() | MDB_MULTIPLE,
         )
     }
@@ -1489,7 +1494,7 @@ impl<'env> RwTxn<'env> {
         &mut self,
         slot: usize,
         key: &[u8],
-        data: PutData<'_>,
+        data: &PutData<'_>,
         flags: u32,
     ) -> Result<usize> {
         let valid = MDB_NOOVERWRITE

@@ -120,6 +120,7 @@ impl<'a> PutData<'a> {
     }
 
     /// Item `k` as node data.
+    #[inline]
     fn item(&self, k: usize) -> NodeVal<'a> {
         let bytes = if self.bytes.is_empty() {
             self.bytes
@@ -356,7 +357,7 @@ impl<'env> RwTxn<'env> {
     ///
     /// Once the delete is done, a failed insert leaves the transaction
     /// half changed. The transaction therefore fails.
-    fn replace_current(&mut self, mc: CRef, key: &[u8], data: PutData<'_>) -> Result<()> {
+    fn replace_current(&mut self, mc: CRef, key: &[u8], data: &PutData<'_>) -> Result<()> {
         self.del_at(mc, 0)?;
         let rc = self.put_at(mc, key, data, 0);
         if rc.is_err() {
@@ -422,11 +423,12 @@ pub(crate) fn branch_size(l: &Layout, ksize: usize) -> usize {
 impl<'env> RwTxn<'env> {
     /// `_mdb_cursor_put`: store `key`/`data` at cursor `mc`. Returns the
     /// number of items stored for `MDB_MULTIPLE` (`data[1].mv_size`).
+    #[inline]
     pub(crate) fn put_at(
         &mut self,
         mc: CRef,
         key: &[u8],
-        data: PutData<'_>,
+        data: &PutData<'_>,
         flags: u32,
     ) -> Result<usize> {
         let rc = fail_on_panic(self, |txn| txn.put_at0(mc, key, data, flags));
@@ -436,7 +438,7 @@ impl<'env> RwTxn<'env> {
         rc
     }
 
-    fn put_at0(&mut self, mc: CRef, key: &[u8], data: PutData<'_>, flags: u32) -> Result<usize> {
+    fn put_at0(&mut self, mc: CRef, key: &[u8], data: &PutData<'_>, flags: u32) -> Result<usize> {
         let mut flags = flags;
         let mut dcount = 0;
         // Check this first so counter will always be zero on any early
@@ -525,7 +527,7 @@ impl<'env> RwTxn<'env> {
                 // Delete and insert instead, before anything else, as
                 // mdb_cursor_del and mdb_cursor_put would
                 // (KNOWN_C_BUGS.md row 56).
-                self.replace_current(mc, key, PutData::bytes(item))?;
+                self.replace_current(mc, key, &PutData::bytes(item))?;
                 return Ok(usize::from(flags & MDB_MULTIPLE != 0));
             }
         }
@@ -564,7 +566,7 @@ impl<'env> RwTxn<'env> {
         let mut mcount = 0;
         let mut first = true;
         loop {
-            let item = data.item(mcount);
+            let item = &data.item(mcount);
             let put = self.put_item(
                 mc,
                 &db,
@@ -727,6 +729,7 @@ impl<'env> RwTxn<'env> {
     ///
     /// `depth` is the `md_depth` of the tree of `mc`. `kd` is the size of
     /// the key and data of a put.
+    #[inline]
     pub(crate) fn spill_check(
         &mut self,
         mc: CRef,
@@ -764,12 +767,13 @@ impl<'env> RwTxn<'env> {
     /// Otherwise returns `(None, insert_data)` for the bookkeeping of the
     /// caller.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn put_item(
         &mut self,
         mc: CRef,
         db: &Db,
         key: &[u8],
-        item: NodeVal<'_>,
+        item: &NodeVal<'_>,
         flags: &mut u32,
         insert_key: bool,
         insert_data: bool,
@@ -836,7 +840,7 @@ impl<'env> RwTxn<'env> {
                         // another size. C would leave it on overflow pages
                         // (KNOWN_C_BUGS.md row 38). Delete and insert. An
                         // MDB_MULTIPLE batch goes on with its next item.
-                        self.replace_current(mc, key, PutData::bytes(item.bytes))?;
+                        self.replace_current(mc, key, &PutData::bytes(item.bytes))?;
                         let rc = (*flags & MDB_MULTIPLE == 0).then_some(Ok(()));
                         return Ok((rc, false));
                     }
@@ -846,7 +850,7 @@ impl<'env> RwTxn<'env> {
                         return self.after_sub(mc, rc, ins, false);
                     }
                     DupStep::Replace => {
-                        self.replace_current(mc, key, PutData::bytes(item.bytes))?;
+                        self.replace_current(mc, key, &PutData::bytes(item.bytes))?;
                         return Ok((Some(Ok(())), false));
                     }
                     DupStep::NewSub {
@@ -873,13 +877,11 @@ impl<'env> RwTxn<'env> {
         }
 
         // new_sub:
-        let node_val = match &new_data {
-            Some(xdata) => NodeVal {
-                size: xdata.len(),
-                bytes: xdata,
-            },
-            None => item,
-        };
+        let built = new_data.as_deref().map(|xdata| NodeVal {
+            size: xdata.len(),
+            bytes: xdata,
+        });
+        let node_val = built.as_ref().unwrap_or(item);
         let rc = self.insert_leaf_node(mc, key, node_val, *flags, insert_key);
         if let Some(xdata) = new_data {
             self.give_scratch(xdata);
@@ -959,7 +961,7 @@ impl<'env> RwTxn<'env> {
         &mut self,
         mc: CRef,
         key: &[u8],
-        item: NodeVal<'_>,
+        item: &NodeVal<'_>,
         flags: u32,
     ) -> Result<CurStep> {
         let ps = self.psize();
@@ -1079,7 +1081,7 @@ impl<'env> RwTxn<'env> {
         &mut self,
         mc: CRef,
         key: &[u8],
-        item: NodeVal<'_>,
+        item: &NodeVal<'_>,
         flags: &mut u32,
         insert_key: bool,
         big_new: bool,
@@ -1098,7 +1100,7 @@ impl<'env> RwTxn<'env> {
         &mut self,
         mc: CRef,
         key: &[u8],
-        item: NodeVal<'_>,
+        item: &NodeVal<'_>,
         flags: &mut u32,
         insert_key: bool,
         big_new: bool,
@@ -1363,11 +1365,12 @@ impl<'env> RwTxn<'env> {
     /// The `new_sub:` stage: add the leaf node for `key` at the cursor
     /// position, splitting the page if it has no room, and move other
     /// cursors on the page past the new node.
+    #[inline]
     fn insert_leaf_node(
         &mut self,
         mc: CRef,
         key: &[u8],
-        rdata: NodeVal<'_>,
+        rdata: &NodeVal<'_>,
         flags: u32,
         insert_key: bool,
     ) -> Result<()> {
@@ -1401,22 +1404,24 @@ impl<'env> RwTxn<'env> {
         // There is room already in this leaf page.
         let ki = self.cur(mc).ki_top();
         self.node_add(mc, ki, key, Some(rdata), 0, nflags)?;
+        if !insert_key {
+            return Ok(());
+        }
         // Adjust other cursors pointing to mp.
-        let (i, snum, dbi, sub) = {
-            let w = self.cur(mc);
-            (w.top, w.snum, w.dbi, w.is_sub())
-        };
-        let mp = self.page_id(mc, i);
-        let mc_ki = self.cur(mc).ki[i];
         for s in 0..self.w.cursors.len() {
-            let Some(m3) = self.w.cursors.peer(s, dbi, sub) else {
+            if s == mc.slot || !self.w.cursors.is_tracked(s) {
+                continue;
+            }
+            let w = self.cur(mc);
+            let (i, snum, mc_ki) = (w.top, w.snum, w.ki[w.top]);
+            let Some(m3) = self.w.cursors.peer(s, w.dbi, w.is_sub()) else {
                 continue;
             };
-            if m3 == mc || self.cur(m3).snum < snum || self.page_id(m3, i) != mp {
+            if self.cur(m3).snum < snum || self.page_id(m3, i) != self.page_id(mc, i) {
                 continue;
             }
             let w3 = self.cur_mut(m3);
-            if w3.ki[i] >= mc_ki && insert_key {
+            if w3.ki[i] >= mc_ki {
                 w3.ki[i] = w3.ki[i].wrapping_add(1);
             }
         }
@@ -1429,7 +1434,7 @@ impl<'env> RwTxn<'env> {
     fn put_sub(
         &mut self,
         mc: CRef,
-        item: NodeVal<'_>,
+        item: &NodeVal<'_>,
         flags: u32,
         dkey: Option<Vec<u8>>,
         sub_root: Option<u64>,
@@ -1445,7 +1450,7 @@ impl<'env> RwTxn<'env> {
     fn put_sub0(
         &mut self,
         mc: CRef,
-        item: NodeVal<'_>,
+        item: &NodeVal<'_>,
         flags: u32,
         dkey: Option<Vec<u8>>,
         sub_root: Option<u64>,
@@ -1477,7 +1482,7 @@ impl<'env> RwTxn<'env> {
         let new_dupdata = dkey.is_some();
         // Converted, write the original data first.
         if let Some(dk) = dkey {
-            let rc = self.put_at(mx, &dk, PutData::empty(), xflags);
+            let rc = self.put_at(mx, &dk, &PutData::empty(), xflags);
             self.give_scratch(dk);
             if let Err(e) = rc {
                 let e = if matches!(e, Error::Mdb(MdbError::KeyExist)) {
@@ -1518,7 +1523,7 @@ impl<'env> RwTxn<'env> {
         } else {
             return Err(Error::einval());
         };
-        let rc = self.put_at(mx, key, PutData::empty(), xflags).map(|_| ());
+        let rc = self.put_at(mx, key, &PutData::empty(), xflags).map(|_| ());
         if flags & u32::from(F_SUBDATA) != 0 {
             self.store_subdb_record(mc)?;
         }
@@ -1596,12 +1601,13 @@ impl<'env> RwTxn<'env> {
     }
 
     /// `mdb_node_add` on the top page of `mc`.
+    #[inline]
     pub(crate) fn node_add(
         &mut self,
         mc: CRef,
         indx: usize,
         key: &[u8],
-        data: Option<NodeVal<'_>>,
+        data: Option<&NodeVal<'_>>,
         pgno: u64,
         flags: u32,
     ) -> Result<()> {
@@ -1623,7 +1629,7 @@ impl<'env> RwTxn<'env> {
         scratch: Option<&mut [u8]>,
         indx: usize,
         key: &[u8],
-        data: Option<NodeVal<'_>>,
+        data: Option<&NodeVal<'_>>,
         pgno: u64,
         flags: u32,
     ) -> Result<()> {

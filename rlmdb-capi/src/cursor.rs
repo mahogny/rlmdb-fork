@@ -29,7 +29,7 @@ use std::ptr::{self, NonNull};
 use rlmdb::consts::{FREE_DBI, MDB_DUPSORT};
 use rlmdb::{CursorOp, Dbi, Transaction};
 
-use crate::handles::{bad_txn, prepared_dbi_check, CursorAccess, CursorInner, MDB_cursor, MDB_txn};
+use crate::handles::{bad_txn, prepared_dbi_check, CursorInner, MDB_cursor, MDB_txn};
 use crate::types::*;
 use crate::SUCCESS;
 
@@ -78,13 +78,13 @@ pub unsafe extern "C" fn mdb_get(
     result.err().unwrap_or(SUCCESS)
 }
 
-/// Returns the persistent flags of `dbi` for a new cursor. The free DB
-/// has none that matter here.
-fn cursor_db_flags(txn: &dyn Transaction, dbi: MDB_dbi) -> c_uint {
+/// The flags that a new cursor of `dbi` remembers, given those of the
+/// database. The free DB has none that matter here.
+fn cursor_db_flags(dbi: MDB_dbi, flags: c_uint) -> c_uint {
     if dbi == FREE_DBI {
         return 0;
     }
-    txn.db_flags(Dbi::from_raw(dbi)).map_or(0, |f| f.bits())
+    flags
 }
 
 /// `mdb_cursor_open`: create a cursor handle.
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn mdb_cursor_open(
             // SAFETY: the cursor is registered with `t` below, which drops
             // it before resetting or ending the read transaction.
             let inner = unsafe { rt.cursor(Dbi::from_raw(dbi)) }.map_err(|e| e.to_err_code())?;
-            let flags = cursor_db_flags(rt.txn(), dbi);
+            let flags = cursor_db_flags(dbi, inner.db_flags());
             Ok(MDB_cursor::new(txn, dbi, flags, CursorInner::Read(inner)))
         })
     } else {
@@ -128,7 +128,8 @@ pub unsafe extern "C" fn mdb_cursor_open(
             let id = w
                 .open_cursor(Dbi::from_raw(dbi))
                 .map_err(|e| e.to_err_code())?;
-            let flags = cursor_db_flags(w, dbi);
+            let flags = w.db_flags(Dbi::from_raw(dbi)).map_or(0, |f| f.bits());
+            let flags = cursor_db_flags(dbi, flags);
             Ok(MDB_cursor::new(txn, dbi, flags, CursorInner::Write(id)))
         })
     };
@@ -188,7 +189,7 @@ pub unsafe extern "C" fn mdb_cursor_renew(txn: *mut MDB_txn, cursor: *mut MDB_cu
         // SAFETY: rebind registers the cursor with `t`, which drops it
         // before resetting or ending the read transaction.
         let inner = unsafe { rt.cursor(Dbi::from_raw(dbi)) }.map_err(|e| e.to_err_code())?;
-        let flags = cursor_db_flags(rt.txn(), dbi);
+        let flags = cursor_db_flags(dbi, inner.db_flags());
         // SAFETY: both handles are live (lmdb.h).
         unsafe { MDB_cursor::rebind(handle, txn, flags, inner) };
         Ok(())
@@ -236,24 +237,46 @@ fn writes_key(
     }
 }
 
-/// Whether `op` needs a `data` argument. A NULL `data` then gives
-/// `EINVAL`.
-fn requires_data(op: CursorOp) -> bool {
-    matches!(
-        op,
+/// The arguments that `op` reads: the key and the data, if it reads them.
+///
+/// A NULL `data` gives `EINVAL` if `op` needs a `data` argument. Some
+/// operations need it only to store their result.
+///
+/// # Safety
+///
+/// `key` and `data` are NULL or valid values (lmdb.h). What they point to
+/// stays valid for `'a`.
+#[inline]
+unsafe fn read_args<'a>(
+    op: CursorOp,
+    key: *const MDB_val,
+    data: *const MDB_val,
+) -> Result<(Option<&'a [u8]>, Option<&'a [u8]>), c_int> {
+    match op {
+        // SAFETY: per this function's contract.
+        CursorOp::Set | CursorOp::SetKey | CursorOp::SetRange => Ok((unsafe { input(key) }?, None)),
         CursorOp::GetBoth
-            | CursorOp::GetBothRange
-            | CursorOp::GetMultiple
-            | CursorOp::NextMultiple
-            | CursorOp::PrevMultiple
-            | CursorOp::FirstDup
-            | CursorOp::LastDup
-    )
+        | CursorOp::GetBothRange
+        | CursorOp::GetMultiple
+        | CursorOp::NextMultiple
+        | CursorOp::PrevMultiple
+        | CursorOp::FirstDup
+        | CursorOp::LastDup
+            if data.is_null() =>
+        {
+            Err(EINVAL)
+        }
+        CursorOp::GetBoth | CursorOp::GetBothRange => {
+            // SAFETY: per this function's contract.
+            Ok((unsafe { input(key) }?, unsafe { input(data) }?))
+        }
+        _ => Ok((None, None)),
+    }
 }
 
 /// A found key/data pair as `MDB_val`s.
-fn raw_entry(e: Option<(&[u8], &[u8])>) -> Option<(MDB_val, MDB_val)> {
-    e.map(|(k, d)| (MDB_val::from_slice(k), MDB_val::from_slice(d)))
+fn raw_entry((k, d): (&[u8], &[u8])) -> (MDB_val, MDB_val) {
+    (MDB_val::from_slice(k), MDB_val::from_slice(d))
 }
 
 /// `mdb_cursor_get`: retrieve by cursor.
@@ -280,74 +303,72 @@ pub unsafe extern "C" fn mdb_cursor_get(
     let Some(c) = (unsafe { MDB_cursor::from_ptr(cursor) }) else {
         return EINVAL;
     };
-    let result = c.with_cursor(|access| {
-        // C checks MDB_TXN_BLOCKED before the operation and its arguments.
-        // with_cursor has checked for a reset read transaction, and has
-        // picked the innermost active child for a write cursor. Whether a
-        // write transaction has failed is for the core to say.
-        if let CursorAccess::Write(w, _) = &access {
+    // C checks MDB_TXN_BLOCKED before the operation and its arguments.
+    // with_cursor checks for a reset read transaction, and picks the innermost
+    // active child for a write cursor. Whether a write transaction has failed
+    // is for the core to say.
+    //
+    // The values point into the map or the transaction's pages and stay valid
+    // after the borrows end, as in C.
+    let op = CursorOp::from_raw(op).ok_or(EINVAL);
+    let result = c.with_cursor(
+        |rc| {
+            let op = op?;
+            // SAFETY: key and data are NULL or valid values (lmdb.h).
+            let (key_in, data_in) = unsafe { read_args(op, key, data) }?;
+            let was_init = rc.is_initialized();
+            let got = rc.get(key_in, data_in, op);
+            let found = raw_entry(got.map_err(|e| e.to_err_code())?.ok_or_else(not_found)?);
+            let store_key = writes_key(op, || was_init, || rc.current_has_dups());
+            // SAFETY: as above.
+            unsafe { store_entry(found, op, store_key, key, data) };
+            Ok(())
+        },
+        |w, id| {
             w.check_usable().map_err(|e| e.to_err_code())?;
-        }
-        let op = CursorOp::from_raw(op).ok_or(EINVAL)?;
-        if data.is_null() && requires_data(op) {
-            return Err(EINVAL);
-        }
-        let key_in = match op {
-            // SAFETY: key is NULL or a valid value (lmdb.h).
-            CursorOp::Set
-            | CursorOp::SetKey
-            | CursorOp::SetRange
-            | CursorOp::GetBoth
-            | CursorOp::GetBothRange => unsafe { input(key) }?,
-            _ => None,
-        };
-        let data_in = match op {
-            // SAFETY: data is a valid value (checked non-NULL above).
-            CursorOp::GetBoth | CursorOp::GetBothRange => unsafe { input(data) }?,
-            _ => None,
-        };
-        // The values point into the map or the transaction's pages and stay
-        // valid after the borrows below end, as in C.
-        let (got, store_key) = match access {
-            CursorAccess::Read(rc) => {
-                let was_init = rc.is_initialized();
-                let got = rc.get(key_in, data_in, op).map(raw_entry);
-                (got, writes_key(op, || was_init, || rc.current_has_dups()))
-            }
-            CursorAccess::Write(w, id) => {
-                // Only MDB_PREV_MULTIPLE uses the answer (see `writes_key`),
-                // so the lookup is skipped for every other operation.
-                let was_init =
-                    op == CursorOp::PrevMultiple && w.cursor_is_initialized(id).unwrap_or(false);
-                let got = w.cursor_get(id, key_in, data_in, op).map(raw_entry);
-                let store = writes_key(
-                    op,
-                    || was_init,
-                    || w.cursor_current_has_dups(id).unwrap_or(false),
-                );
-                (got, store)
-            }
-        };
-        match got {
-            Ok(Some((k, d))) => {
-                if store_key && !key.is_null() {
-                    // SAFETY: key is non-NULL and writable (lmdb.h).
-                    unsafe { *key = k };
-                }
-                // When MDB_GET_MULTIPLE has nothing to fetch, C returns
-                // success and leaves `data` untouched (KNOWN_C_BUGS.md
-                // row 8).
-                if !(op == CursorOp::GetMultiple && d.mv_size == 0) && !data.is_null() {
-                    // SAFETY: data is non-NULL and writable (lmdb.h).
-                    unsafe { *data = d };
-                }
-                Ok(())
-            }
-            Ok(None) => Err(not_found()),
-            Err(e) => Err(e.to_err_code()),
-        }
-    });
+            let op = op?;
+            // SAFETY: as above.
+            let (key_in, data_in) = unsafe { read_args(op, key, data) }?;
+            // Only MDB_PREV_MULTIPLE uses the answer (see `writes_key`), so
+            // the lookup is skipped for every other operation.
+            let was_init =
+                op == CursorOp::PrevMultiple && w.cursor_is_initialized(id).unwrap_or(false);
+            let got = w.cursor_get(id, key_in, data_in, op);
+            let found = raw_entry(got.map_err(|e| e.to_err_code())?.ok_or_else(not_found)?);
+            let has_dups = || w.cursor_current_has_dups(id).unwrap_or(false);
+            let store_key = writes_key(op, || was_init, has_dups);
+            // SAFETY: as above.
+            unsafe { store_entry(found, op, store_key, key, data) };
+            Ok(())
+        },
+    );
     result.err().unwrap_or(SUCCESS)
+}
+
+/// Stores the key and the data that `op` found in the arguments of
+/// `mdb_cursor_get`. The key is stored only if `store_key` is set.
+///
+/// # Safety
+///
+/// `key` and `data` are NULL or writable (lmdb.h).
+#[inline]
+unsafe fn store_entry(
+    (k, d): (MDB_val, MDB_val),
+    op: CursorOp,
+    store_key: bool,
+    key: *mut MDB_val,
+    data: *mut MDB_val,
+) {
+    if store_key && !key.is_null() {
+        // SAFETY: key is non-NULL and writable.
+        unsafe { *key = k };
+    }
+    // When MDB_GET_MULTIPLE has nothing to fetch, C returns success and leaves
+    // `data` untouched (KNOWN_C_BUGS.md row 8).
+    if !(op == CursorOp::GetMultiple && d.mv_size == 0) && !data.is_null() {
+        // SAFETY: data is non-NULL and writable.
+        unsafe { *data = d };
+    }
 }
 
 /// `mdb_cursor_count`: return the count of duplicates for the current key.
@@ -363,13 +384,10 @@ pub unsafe extern "C" fn mdb_cursor_count(cursor: *mut MDB_cursor, countp: *mut 
     if c.db_flags() & MDB_DUPSORT == 0 {
         return rlmdb::MdbError::Incompatible.to_err_code();
     }
-    let result = c.with_cursor(|access| {
-        match access {
-            CursorAccess::Read(rc) => rc.count(),
-            CursorAccess::Write(w, id) => w.cursor_count(id),
-        }
-        .map_err(|e| e.to_err_code())
-    });
+    let result = c.with_cursor(
+        |rc| rc.count().map_err(|e| e.to_err_code()),
+        |w, id| w.cursor_count(id).map_err(|e| e.to_err_code()),
+    );
     match result {
         Ok(n) => {
             // SAFETY: countp is non-NULL and writable (lmdb.h).

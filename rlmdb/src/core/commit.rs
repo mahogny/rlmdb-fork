@@ -146,7 +146,7 @@ impl<'env> RwTxn<'env> {
             }
             let name = self.core.env.dbis.name_at(i, e.seq)?;
             let rec: [u8; 48] = e.db.to_bytes();
-            self.put_at(mc, &name, PutData::bytes(&rec), u32::from(F_SUBDATA))?;
+            self.put_at(mc, &name, &PutData::bytes(&rec), u32::from(F_SUBDATA))?;
         }
         Ok(())
     }

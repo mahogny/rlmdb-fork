@@ -48,7 +48,7 @@ use std::ptr;
 
 use rlmdb::consts::MDB_RDONLY;
 
-use crate::handles::{CursorAccess, MDB_cursor, MDB_env, MDB_txn};
+use crate::handles::{MDB_cursor, MDB_env, MDB_txn};
 use crate::txn::WRITE_TXN_OPEN_ON_THIS_THREAD;
 use crate::types::*;
 use crate::SUCCESS;
@@ -135,10 +135,10 @@ pub unsafe extern "C" fn mdb_cursor_is_db(cursor: *mut MDB_cursor) -> c_int {
     let Some(c) = (unsafe { MDB_cursor::from_ptr(cursor) }) else {
         return 0;
     };
-    let is_db = c.with_cursor(|access| match access {
-        CursorAccess::Read(rc) => Ok(rc.current_is_db()),
-        CursorAccess::Write(w, id) => w.cursor_is_db(id).map_err(|e| e.to_err_code()),
-    });
+    let is_db = c.with_cursor(
+        |rc| Ok(rc.current_is_db()),
+        |w, id| w.cursor_is_db(id).map_err(|e| e.to_err_code()),
+    );
     c_int::from(is_db.unwrap_or(false))
 }
 

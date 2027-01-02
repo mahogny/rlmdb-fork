@@ -44,7 +44,7 @@ impl<'env> RwTxn<'env> {
         &mut self,
         mc: CRef,
         newkey: &[u8],
-        newdata: Option<NodeVal<'_>>,
+        newdata: Option<&NodeVal<'_>>,
         newpgno: u64,
         nflags: u32,
     ) -> Result<()> {
@@ -70,7 +70,7 @@ impl<'env> RwTxn<'env> {
         &mut self,
         mc: CRef,
         newkey: &[u8],
-        newdata: Option<NodeVal<'_>>,
+        newdata: Option<&NodeVal<'_>>,
         newpgno: u64,
         nflags: u32,
         mn_slot: &mut Option<usize>,
@@ -348,11 +348,11 @@ impl<'env> RwTxn<'env> {
                     node_key = node.key().ok_or_else(corrupted)?;
                     rkey = node_key;
                     if is_leaf {
-                        node_data = node_body(&node)?;
-                        rdata = Some(NodeVal {
+                        node_data = NodeVal {
                             size: node.data_size(),
-                            bytes: node_data,
-                        });
+                            bytes: node_body(&node)?,
+                        };
+                        rdata = Some(&node_data);
                         pgno = 0;
                     } else {
                         rdata = None;

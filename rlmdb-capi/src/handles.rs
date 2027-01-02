@@ -1210,14 +1210,6 @@ pub(crate) enum CursorInner {
     Write(CursorId),
 }
 
-/// What an operation on a cursor gets to work with.
-pub(crate) enum CursorAccess<'a> {
-    /// A cursor of a read-only transaction.
-    Read(&'a mut ErasedRoCursor),
-    /// A cursor of a write transaction: the transaction and the handle.
-    Write(&'a mut RwTxn<'static>, CursorId),
-}
-
 /// `MDB_cursor`, a cursor handle. It is opaque to C.
 pub struct MDB_cursor {
     /// The transaction that this cursor is bound to. It is NULL once that
@@ -1310,29 +1302,34 @@ impl MDB_cursor {
         }
     }
 
-    /// Runs `f` on the cursor. Returns `EINVAL` for a detached cursor,
-    /// which includes every cursor of a reset transaction, and for a
-    /// cursor that `mdb_txn_prepare` closed.
+    /// Runs `read` on a cursor of a read-only transaction, or `write` on a
+    /// write transaction and the cursor's handle there.
+    ///
+    /// Returns `EINVAL` for a detached cursor, which includes every cursor of
+    /// a reset transaction, and for a cursor that `mdb_txn_prepare` closed.
+    #[inline]
     pub(crate) fn with_cursor<T>(
         &self,
-        f: impl FnOnce(CursorAccess<'_>) -> Result<T, c_int>,
+        read: impl FnOnce(&mut ErasedRoCursor) -> Result<T, c_int>,
+        write: impl FnOnce(&mut RwTxn<'static>, CursorId) -> Result<T, c_int>,
     ) -> Result<T, c_int> {
         let txn = self.txn().ok_or(libc::EINVAL)?;
-        if let Some(id) = self.write_id() {
-            // A cursor of an ancestor works through the active child, as
-            // in C. The core accepts the handles of ancestors there.
-            // SAFETY: the innermost child is NULL or a live handle, see
-            // MDB_txn::innermost_child.
-            let active = unsafe { MDB_txn::from_ptr(txn.innermost_child()) }.unwrap_or(txn);
-            return active.with_write(|w| f(CursorAccess::Write(w, id)));
-        }
-        txn.with_read(bad_txn(), |_| {
-            let mut inner = self.inner.try_borrow_mut().map_err(|_| libc::EINVAL)?;
-            match inner.as_mut() {
-                Some(CursorInner::Read(cursor)) => f(CursorAccess::Read(cursor)),
-                _ => Err(libc::EINVAL),
+        // It is borrowed if a callback of an operation on this cursor calls.
+        let mut inner = self.inner.try_borrow_mut().map_err(|_| libc::EINVAL)?;
+        match &mut *inner {
+            Some(CursorInner::Read(cursor)) => txn.with_read(bad_txn(), |_| read(cursor)),
+            Some(CursorInner::Write(id)) => {
+                let id = *id;
+                drop(inner);
+                // A cursor of an ancestor works through the active child, as
+                // in C. The core accepts the handles of ancestors there.
+                // SAFETY: the innermost child is NULL or a live handle, see
+                // MDB_txn::innermost_child.
+                let active = unsafe { MDB_txn::from_ptr(txn.innermost_child()) }.unwrap_or(txn);
+                active.with_write(|w| write(w, id))
             }
-        })
+            None => txn.with_read(bad_txn(), |_| Err(libc::EINVAL)),
+        }
     }
 
     /// Binds this cursor to `txn` with a fresh Rust cursor, for

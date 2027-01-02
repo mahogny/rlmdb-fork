@@ -58,7 +58,7 @@ use rlmdb::consts::{
 };
 use rlmdb::{Dbi, MdbError, RwTxn, Transaction, WriteFlags};
 
-use crate::handles::{bad_txn, CursorAccess, MDB_cursor, MDB_env, MDB_txn};
+use crate::handles::{bad_txn, MDB_cursor, MDB_env, MDB_txn};
 use crate::txn::WRITE_TXN_OPEN_ON_THIS_THREAD;
 use crate::types::*;
 use crate::SUCCESS;
@@ -352,26 +352,17 @@ pub unsafe extern "C" fn mdb_put(
         }
         return libc::EACCES;
     }
-    // A prepared transaction: C's handle and flag checks, then
-    // MDB_TXN_BLOCKED.
-    if let Some(checked) = t.prepared_dbi(dbi, true) {
-        return match checked {
-            Err(code) => code,
-            Ok(()) if flags & !PUT_FLAGS != 0 => EINVAL,
-            Ok(()) => bad_txn(),
-        };
-    }
     let limits = CopyLimits::of(t.env());
     // SAFETY: key and data point to valid values (lmdb.h).
     let (key_in, value) = match unsafe { (put_key_input(key, limits.key), &mut *data) } {
         (Ok(k), v) => (k, v),
-        (Err(code), _) => return code,
+        (Err(code), _) => return prepared_put_error(t, dbi, flags).unwrap_or(code),
     };
     let key_copy = InputCopy::new(key_in, limits.key);
     let k = key_copy.get(key_in);
     let db = Dbi::from_raw(dbi);
     let wflags = WriteFlags::from_bits_retain(flags);
-    code(t.with_write(|w| {
+    let result = t.with_write(|w| {
         if flags & MDB_RESERVE != 0 {
             let result = w.reserve(db, k, value.mv_size, wflags).map(|space| {
                 value.mv_data = space.as_mut_ptr().cast();
@@ -385,7 +376,26 @@ pub unsafe extern "C" fn mdb_put(
         let result = w.put(db, k, d_copy.get(d), wflags);
         // SAFETY: data is writable (lmdb.h).
         unsafe { put_result(w, db, k, flags, data, result) }
-    }))
+    });
+    match result {
+        Ok(()) => SUCCESS,
+        Err(code) => prepared_put_error(t, dbi, flags).unwrap_or(code),
+    }
+}
+
+/// The error of an `mdb_put` in a prepared transaction, or `None` for any
+/// other transaction. C makes the handle and flag checks, and then the one
+/// for `MDB_TXN_BLOCKED`.
+///
+/// No put works in a prepared transaction. So this is only asked once the put
+/// has failed.
+#[cold]
+fn prepared_put_error(t: &MDB_txn, dbi: MDB_dbi, flags: c_uint) -> Option<c_int> {
+    Some(match t.prepared_dbi(dbi, true)? {
+        Err(code) => code,
+        Ok(()) if flags & !PUT_FLAGS != 0 => EINVAL,
+        Ok(()) => bad_txn(),
+    })
 }
 
 /// `mdb_del`: delete items from a database.
@@ -514,74 +524,74 @@ pub unsafe extern "C" fn mdb_cursor_put(
     let key_copy = InputCopy::new(key_in, limits.key);
     let k = key_copy.get(key_in);
     let wflags = WriteFlags::from_bits_retain(flags);
-    code(c.with_cursor(|access| {
-        let CursorAccess::Write(w, id) = access else {
-            return Err(libc::EACCES);
-        };
-        let db = Dbi::from_raw(c.dbi());
-        if let Some((size, count)) = multiple {
-            if size.wrapping_sub(1) >= limits.key {
-                // The items are empty, or longer than the maximum key size.
-                // C refuses both with MDB_BAD_VALSIZE in its size checks,
-                // which come after MDB_BAD_TXN and the key checks, and it
-                // does not read the items. A put of empty data fails the
-                // same checks, so that is what runs here.
-                let flags = WriteFlags::from_bits_retain(flags & !MDB_MULTIPLE);
-                return w.cursor_put(id, k, &[], flags).map_err(|e| e.to_err_code());
+    code(c.with_cursor(
+        |_| Err(libc::EACCES),
+        |w, id| {
+            let db = Dbi::from_raw(c.dbi());
+            if let Some((size, count)) = multiple {
+                if size.wrapping_sub(1) >= limits.key {
+                    // The items are empty, or longer than the maximum key size.
+                    // C refuses both with MDB_BAD_VALSIZE in its size checks,
+                    // which come after MDB_BAD_TXN and the key checks, and it
+                    // does not read the items. A put of empty data fails the
+                    // same checks, so that is what runs here.
+                    let flags = WriteFlags::from_bits_retain(flags & !MDB_MULTIPLE);
+                    return w.cursor_put(id, k, &[], flags).map_err(|e| e.to_err_code());
+                }
+                // No buffer holds more than isize::MAX bytes. C would read
+                // past the caller's buffer here.
+                if value.mv_data.is_null() || size * count > isize::MAX as usize {
+                    return Err(EINVAL);
+                }
+                // SAFETY: data[0] covers count items of size bytes (lmdb.h).
+                // The product does not overflow and is at most isize::MAX
+                // (both checked above).
+                let items =
+                    unsafe { std::slice::from_raw_parts(value.mv_data as *const u8, size * count) };
+                // The items may be what MDB_GET_MULTIPLE returned from a dirty
+                // page of this transaction, and the put changes that page. So
+                // items of a page's worth or less are copied, see "Copies of
+                // keys and data" in the module documentation.
+                let items_copy = (items.len() <= limits.multiple).then(|| items.to_vec());
+                let items = items_copy.as_deref().unwrap_or(items);
+                let result = w.cursor_put_multiple(id, k, items, size, wflags);
+                let stored = match &result {
+                    Ok(stored) => *stored,
+                    Err(_) => w.multiple_stored(),
+                };
+                if stored == 0 {
+                    // With MDB_NOOVERWRITE, data[0] returns the existing item.
+                    // SAFETY: data is writable (lmdb.h).
+                    return unsafe { put_result(w, db, k, flags, data, result.map(|_| ())) };
+                }
+                // As C does, store the count, and advance data[0] to the last
+                // item stored. If not all items were stored, advance it to the
+                // first one that was not. That is the one that failed.
+                let advanced = if stored == count { stored - 1 } else { stored };
+                value.mv_data = value
+                    .mv_data
+                    .cast::<u8>()
+                    .wrapping_add(advanced * size)
+                    .cast();
+                // SAFETY: data points to an array of two values (lmdb.h).
+                unsafe { (*data.add(1)).mv_size = stored };
+                return result.map(|_| ()).map_err(|e| e.to_err_code());
             }
-            // No buffer holds more than isize::MAX bytes. C would read
-            // past the caller's buffer here.
-            if value.mv_data.is_null() || size * count > isize::MAX as usize {
-                return Err(EINVAL);
-            }
-            // SAFETY: data[0] covers count items of size bytes (lmdb.h).
-            // The product does not overflow and is at most isize::MAX
-            // (both checked above).
-            let items =
-                unsafe { std::slice::from_raw_parts(value.mv_data as *const u8, size * count) };
-            // The items may be what MDB_GET_MULTIPLE returned from a dirty
-            // page of this transaction, and the put changes that page. So
-            // items of a page's worth or less are copied, see "Copies of
-            // keys and data" in the module documentation.
-            let items_copy = (items.len() <= limits.multiple).then(|| items.to_vec());
-            let items = items_copy.as_deref().unwrap_or(items);
-            let result = w.cursor_put_multiple(id, k, items, size, wflags);
-            let stored = match &result {
-                Ok(stored) => *stored,
-                Err(_) => w.multiple_stored(),
-            };
-            if stored == 0 {
-                // With MDB_NOOVERWRITE, data[0] returns the existing item.
+            if flags & MDB_RESERVE != 0 {
+                let result = w
+                    .cursor_reserve(id, k, value.mv_size, wflags)
+                    .map(|space| value.mv_data = space.as_mut_ptr().cast());
                 // SAFETY: data is writable (lmdb.h).
-                return unsafe { put_result(w, db, k, flags, data, result.map(|_| ())) };
+                return unsafe { put_result(w, db, k, flags, data, result) };
             }
-            // As C does, store the count, and advance data[0] to the last
-            // item stored. If not all items were stored, advance it to the
-            // first one that was not. That is the one that failed.
-            let advanced = if stored == count { stored - 1 } else { stored };
-            value.mv_data = value
-                .mv_data
-                .cast::<u8>()
-                .wrapping_add(advanced * size)
-                .cast();
-            // SAFETY: data points to an array of two values (lmdb.h).
-            unsafe { (*data.add(1)).mv_size = stored };
-            return result.map(|_| ()).map_err(|e| e.to_err_code());
-        }
-        if flags & MDB_RESERVE != 0 {
-            let result = w
-                .cursor_reserve(id, k, value.mv_size, wflags)
-                .map(|space| value.mv_data = space.as_mut_ptr().cast());
+            // SAFETY: data points to a valid value (lmdb.h).
+            let d = unsafe { put_data_input(data) }?;
+            let d_copy = InputCopy::new(d, limits.data);
+            let result = w.cursor_put(id, k, d_copy.get(d), wflags);
             // SAFETY: data is writable (lmdb.h).
-            return unsafe { put_result(w, db, k, flags, data, result) };
-        }
-        // SAFETY: data points to a valid value (lmdb.h).
-        let d = unsafe { put_data_input(data) }?;
-        let d_copy = InputCopy::new(d, limits.data);
-        let result = w.cursor_put(id, k, d_copy.get(d), wflags);
-        // SAFETY: data is writable (lmdb.h).
-        unsafe { put_result(w, db, k, flags, data, result) }
-    }))
+            unsafe { put_result(w, db, k, flags, data, result) }
+        },
+    ))
 }
 
 /// `mdb_cursor_del`: delete the current key/data pair. With
@@ -602,10 +612,10 @@ pub unsafe extern "C" fn mdb_cursor_del(cursor: *mut MDB_cursor, flags: c_uint) 
         None => return EINVAL,
     }
     let wflags = WriteFlags::from_bits_retain(flags & MDB_NODUPDATA);
-    code(c.with_cursor(|access| match access {
-        CursorAccess::Write(w, id) => w.cursor_del(id, wflags).map_err(|e| e.to_err_code()),
-        CursorAccess::Read(_) => Err(libc::EACCES),
-    }))
+    code(c.with_cursor(
+        |_| Err(libc::EACCES),
+        |w, id| w.cursor_del(id, wflags).map_err(|e| e.to_err_code()),
+    ))
 }
 
 /// `mdb_drop`: empty a database (`del == 0`), or delete and close it
