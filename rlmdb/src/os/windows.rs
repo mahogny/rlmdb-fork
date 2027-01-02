@@ -1350,14 +1350,6 @@ impl LockMap {
         self.atomic_u64(offset).store(v, Ordering::SeqCst)
     }
 
-    /// Like [`LockMap::store_u64`], but only what this thread did before is
-    /// ordered before the store. The reads that follow are not ordered after
-    /// it. On x86 this is a plain store, where `store_u64` is a slow one.
-    #[inline]
-    pub fn store_u64_release(&self, offset: usize, v: u64) {
-        self.atomic_u64(offset).store(v, Ordering::Release)
-    }
-
     /// Copies `len` bytes at `offset` with volatile byte reads, e.g. a
     /// mutex name or the header.
     pub fn read_bytes(&self, offset: usize, len: usize) -> Vec<u8> {

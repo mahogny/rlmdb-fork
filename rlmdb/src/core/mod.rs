@@ -125,7 +125,7 @@ pub use env::{
 };
 pub use reader::{format_reader_list, ReaderInfo};
 pub use ro_cursor::{CursorOp, Entry, RoCursor};
-pub use txn::{InactiveTxn, RoTxn, Transaction};
+pub use txn::{InactiveTxn, ReusableRoTxn, RoTxn, Transaction};
 pub use txn_rw::{CursorId, RwCursor, RwTxn};
 
 /// Statistics for a database (`MDB_stat`).
