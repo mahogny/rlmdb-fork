@@ -55,7 +55,7 @@ use crate::core::dbi::DB_DIRTY;
 use crate::core::freelist::PageInit;
 use crate::core::page_ops::{self, even, KeyUpdate, NodeBody};
 use crate::core::txn_rw::{fail_on_panic, RwTxn, TXN_ERROR};
-use crate::core::wcursor::{CRef, SUBPAGE};
+use crate::core::wcursor::{init_sub, CRef, SUBPAGE};
 use crate::error::{Error, MdbError, Result};
 use crate::format::layout::{Format, Layout, OverflowRef, NODE_SIZE};
 use crate::format::node::{F_BIGDATA, F_DUPDATA, F_SUBDATA};
@@ -160,7 +160,10 @@ enum DupStep {
     /// `goto current`: overwrite the single item.
     Current,
     /// `goto put_sub`: the node already holds room for the new item.
-    PutSub,
+    ///
+    /// `entered` says that the sub-cursor is set up for the node already, as
+    /// [`RwTxn::xcursor_init1`] does.
+    PutSub { entered: bool },
     /// `MDB_CURRENT` with an item that does not fit the sub-page: delete the
     /// current item, then insert the new one ([`RwTxn::replace_current`]).
     Replace,
@@ -860,8 +863,8 @@ impl<'env> RwTxn<'env> {
                         return Ok((rc, false));
                     }
                     DupStep::Current => go_current = true,
-                    DupStep::PutSub => {
-                        let (rc, ins) = self.put_sub(mc, item, *flags, None, None, false);
+                    DupStep::PutSub { entered } => {
+                        let (rc, ins) = self.put_sub(mc, item, *flags, None, None, entered);
                         return self.after_sub(mc, rc, ins, false);
                     }
                     DupStep::Replace => {
@@ -908,7 +911,7 @@ impl<'env> RwTxn<'env> {
         match do_sub {
             None => Ok((None, insert_data)),
             Some((sub_root, dkey)) => {
-                let (rc, ins) = self.put_sub(mc, item, *flags, dkey, sub_root, insert_key);
+                let (rc, ins) = self.put_sub(mc, item, *flags, dkey, sub_root, false);
                 self.after_sub(mc, rc, ins, insert_key)
             }
         }
@@ -1150,17 +1153,25 @@ impl<'env> RwTxn<'env> {
     /// place.
     fn use_subpage(&mut self, mc: CRef, ki: usize, flags: &mut u32) -> Result<DupStep> {
         let l = self.layout();
+        let parent_flags = u32::from(self.db_of(mc).flags);
         let leaf_pgno = self.cur(mc).pg_top();
-        let page = self.top_page_mut(mc)?;
+        // The leaf is looked up once, to mark its sub-page and to enter it.
+        let (page, x) = self.leaf_mut_and_sub(mc)?;
         let range = page_ops::node_data_range(l, page, ki).ok_or_else(corrupted)?;
         let sp = &mut page[range];
         page_ops::set_flags(l, sp, page_ops::flags(l, sp) | l.subpage_dirty());
         page_ops::set_pgno(sp, leaf_pgno);
-        let x = self.cur_mut(CRef::sub(mc.slot));
-        x.pg[0] = SUBPAGE;
-        x.subp = true;
+        // With MDB_CURRENT the sub-cursor keeps its position, see `put_sub0`.
+        let entered = *flags & (MDB_CURRENT | MDB_APPENDDUP) != MDB_CURRENT;
+        if entered {
+            let leaf = PageRef::with_layout(page, l).ok_or_else(corrupted)?;
+            init_sub(leaf.node(ki).ok_or_else(corrupted)?, parent_flags, x)?;
+        } else {
+            x.c.pg[0] = SUBPAGE;
+            x.c.subp = true;
+        }
         *flags |= u32::from(F_DUPDATA);
-        Ok(DupStep::PutSub)
+        Ok(DupStep::PutSub { entered })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1309,7 +1320,7 @@ impl<'env> RwTxn<'env> {
             } else if nflags & F_SUBDATA != 0 {
                 // Data is on sub-DB, just store it.
                 *flags |= u32::from(F_DUPDATA | F_SUBDATA);
-                return Ok(DupStep::PutSub);
+                return Ok(DupStep::PutSub { entered: false });
             } else {
                 // Data is on a sub-page that must grow.
                 xsize = olddata.len() + offset;
@@ -1496,9 +1507,9 @@ impl<'env> RwTxn<'env> {
         flags: u32,
         dkey: Option<Vec<u8>>,
         sub_root: Option<u64>,
-        insert_key: bool,
+        entered: bool,
     ) -> (Result<()>, bool) {
-        match self.put_sub0(mc, item, flags, dkey, sub_root, insert_key) {
+        match self.put_sub0(mc, item, flags, dkey, sub_root, entered) {
             Ok(r) => r,
             Err(e) => (Err(e), false),
         }
@@ -1512,7 +1523,7 @@ impl<'env> RwTxn<'env> {
         flags: u32,
         dkey: Option<Vec<u8>>,
         sub_root: Option<u64>,
-        _insert_key: bool,
+        entered: bool,
     ) -> Result<(Result<()>, bool)> {
         let mx = CRef::sub(mc.slot);
         let leaf_flags;
@@ -1524,7 +1535,11 @@ impl<'env> RwTxn<'env> {
             leaf_flags = p.node(self.cur(mc).ki_top()).ok_or_else(corrupted)?.flags();
             MDB_CURRENT | MDB_NOSPILL
         } else {
-            leaf_flags = self.xcursor_init1(mc)?;
+            leaf_flags = if entered {
+                F_DUPDATA
+            } else {
+                self.xcursor_init1(mc)?
+            };
             if flags & MDB_NODUPDATA != 0 {
                 MDB_NOOVERWRITE | MDB_NOSPILL
             } else {
