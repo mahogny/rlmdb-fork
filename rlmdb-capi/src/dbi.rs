@@ -86,8 +86,8 @@ pub unsafe extern "C" fn mdb_dbi_open(
         // This happens with LMDB 1.0: a key in the main DB ends with the
         // NUL of the name, so the address of the key is a valid name.
         let max_key = t.env().open_env().map_or(0, |e| e.max_key_size());
-        let copy = name.map(|n| InputCopy::new(n, max_key));
-        let name = name.zip(copy.as_ref()).map(|(n, c)| c.get(n));
+        let mut copy = InputCopy::empty();
+        let name = name.map(|n| copy.fill(n, max_key));
         t.with_write(|w| {
             w.create_db_bytes(name, DatabaseFlags::from_bits_retain(flags))
                 .map_err(|e| e.to_err_code())
