@@ -44,7 +44,7 @@
 //! Nothing here hands out `'static` references. Values read through an
 //! erased transaction or cursor borrow the erased handle itself.
 
-use rlmdb::{Dbi, Environment, InactiveTxn, PreparedTxn, RoCursor, RoTxn, RwTxn, Transaction};
+use rlmdb::{Dbi, Environment, PreparedTxn, ReusableRoTxn, RoCursor, RoTxn, RwTxn, Transaction};
 use std::cell::UnsafeCell;
 use std::ffi::c_uint;
 use std::mem::MaybeUninit;
@@ -54,7 +54,7 @@ use std::ptr::NonNull;
 /// transaction once, and uses the memory again after `mdb_txn_reset`.
 ///
 /// It is empty at first. An [`ErasedRoTxn`] fills it, and owns what is in it.
-pub(crate) struct RoTxnSpace(UnsafeCell<MaybeUninit<RoTxn<'static>>>);
+pub(crate) struct RoTxnSpace(UnsafeCell<MaybeUninit<ReusableRoTxn<'static>>>);
 
 impl RoTxnSpace {
     /// Memory without a transaction.
@@ -64,8 +64,20 @@ impl RoTxnSpace {
 }
 
 /// An active read transaction at a stable address, in a [`RoTxnSpace`].
-pub(crate) struct ErasedRoTxn {
-    txn: NonNull<RoTxn<'static>>,
+pub(crate) struct ErasedRoTxn(StoredRoTxn);
+
+/// A read transaction in a [`RoTxnSpace`], active or reset.
+struct StoredRoTxn {
+    txn: NonNull<ReusableRoTxn<'static>>,
+}
+
+impl Drop for StoredRoTxn {
+    /// `mdb_txn_abort`.
+    fn drop(&mut self) {
+        // SAFETY: `ErasedRoTxn::store` put a transaction there, and `self` is
+        // its only owner. No cursor refers to it any more (rule 3).
+        unsafe { self.txn.drop_in_place() };
+    }
 }
 
 impl ErasedRoTxn {
@@ -99,16 +111,19 @@ impl ErasedRoTxn {
         // SAFETY: the pointer comes from a reference, so it is valid and not
         // null. The memory is in an UnsafeCell, so it may be written. Nobody
         // else uses it, because no other transaction is in it.
-        let txn = unsafe { NonNull::from((*space.0.get()).write(txn)) };
-        ErasedRoTxn { txn }
+        let txn = unsafe { NonNull::from((*space.0.get()).write(ReusableRoTxn::new(txn))) };
+        ErasedRoTxn(StoredRoTxn { txn })
     }
 
     /// The transaction. Slices read through it borrow `self`.
+    #[inline]
     pub(crate) fn txn(&self) -> &RoTxn<'static> {
-        // SAFETY: self owns the transaction in the space. It is only moved
-        // out or dropped in Drop or `into_inner`, and never accessed mutably
-        // while self exists. The space outlives self, see `store`.
-        unsafe { self.txn.as_ref() }
+        // SAFETY: self owns the transaction in the space. It is accessed
+        // mutably only in `reset`, `renew` and Drop, which take `self` by
+        // value or mutably. The space outlives self, see `store`.
+        let txn = unsafe { self.0.txn.as_ref() };
+        // It is active: `store` and `renew` return it so.
+        txn.txn().expect("an active transaction")
     }
 
     /// Makes a cursor over `dbi`, for `mdb_cursor_open` and
@@ -127,50 +142,32 @@ impl ErasedRoTxn {
         Ok(ErasedRoCursor { cursor })
     }
 
-    /// `mdb_txn_reset`: releases the snapshot and keeps the reader slot.
-    pub(crate) fn reset(self) -> ErasedInactiveTxn {
-        ErasedInactiveTxn {
-            txn: self.into_inner().reset(),
-        }
-    }
-
-    fn into_inner(self) -> RoTxn<'static> {
-        let ptr = self.txn;
-        std::mem::forget(self);
-        // SAFETY: `store` put a transaction there. `self` was forgotten, so
-        // this is the only owner, and nobody reads the memory as a
-        // transaction again. No cursor refers to it any more (rule 3).
-        unsafe { ptr.read() }
+    /// `mdb_txn_reset`: releases the snapshot and keeps the reader slot. The
+    /// transaction stays in its space.
+    pub(crate) fn reset(mut self) -> ErasedInactiveTxn {
+        // SAFETY: self owns the transaction, and is given by value. So nobody
+        // else refers to it: slices borrow self, and no cursor is left
+        // (rule 3).
+        unsafe { self.0.txn.as_mut() }.reset();
+        ErasedInactiveTxn(self.0)
     }
 }
 
-impl Drop for ErasedRoTxn {
-    /// `mdb_txn_abort`.
-    fn drop(&mut self) {
-        // SAFETY: as in `into_inner`. `self` is being dropped.
-        unsafe { self.txn.drop_in_place() };
-    }
-}
-
-/// A read transaction after `mdb_txn_reset`. It owns a reader slot only.
-pub(crate) struct ErasedInactiveTxn {
-    txn: InactiveTxn<'static>,
-}
+/// A read transaction after `mdb_txn_reset`. It owns a reader slot, and the
+/// space of the transaction.
+pub(crate) struct ErasedInactiveTxn(StoredRoTxn);
 
 impl ErasedInactiveTxn {
-    /// `mdb_txn_renew`. The transaction is stored in `space`. On failure the
-    /// reader slot is released.
-    ///
-    /// # Safety
-    ///
-    /// `space` must stay alive and must not move until the returned value has
-    /// been dropped. No other transaction may be in it.
-    pub(crate) unsafe fn renew(self, space: &RoTxnSpace) -> rlmdb::Result<ErasedRoTxn> {
+    /// `mdb_txn_renew`, in place. On failure the reader slot is released and
+    /// the space is empty again.
+    pub(crate) fn renew(mut self) -> rlmdb::Result<ErasedRoTxn> {
         // The environment is the one the transaction was begun on. It is
         // still alive, by the contract of `ErasedRoTxn::begin`.
-        let txn = self.txn.renew()?;
-        // SAFETY: per this function's contract.
-        Ok(unsafe { ErasedRoTxn::store(txn, space) })
+        //
+        // SAFETY: self owns the transaction, and nobody can have a reference
+        // to one that was reset, see `ErasedRoTxn::reset`.
+        unsafe { self.0.txn.as_mut() }.renew()?;
+        Ok(ErasedRoTxn(self.0))
     }
 }
 

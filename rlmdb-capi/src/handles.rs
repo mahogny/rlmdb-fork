@@ -826,13 +826,12 @@ impl MDB_txn {
             return libc::EINVAL;
         };
         let renewed = match std::mem::replace(&mut *state, TxnState::Finished) {
-            // SAFETY: the handle is on the heap and does not move. Whoever
-            // frees it drops its state first. The space is empty, because the
-            // state was not `Read`.
-            TxnState::Reset(inactive) => unsafe { inactive.renew(&self.read_space) },
+            TxnState::Reset(inactive) => inactive.renew(),
             TxnState::Finished => match self.env().open_env() {
                 // SAFETY: the environment outlives its transactions
-                // (crate::erased rule 1). For the space, see above.
+                // (crate::erased rule 1). The handle is on the heap and does
+                // not move. Whoever frees it drops its state first. The space
+                // is empty, because the state was `Finished`.
                 Some(env) => unsafe { ErasedRoTxn::begin(env, &self.read_space) },
                 None => return libc::EINVAL,
             },

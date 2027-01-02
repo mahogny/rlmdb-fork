@@ -1026,6 +1026,19 @@ impl<'env> RoTxn<'env> {
         }
     }
 
+    /// Takes the latest snapshot for a transaction that was reset and still
+    /// has its slot. Its map must be the current one.
+    fn renew_in_place(&mut self, writer_held: bool) -> Result<()> {
+        if let ReaderSlot::Shared { lock, index } = self.slot {
+            if !lock.slot_is_idle_and_ours(index) {
+                // Not ours any more: do not release it on drop.
+                self.slot = ReaderSlot::None;
+                return Err(MdbError::BadRslot.into());
+            }
+        }
+        self.take_snapshot(Environment::read_meta_in, writer_held)
+    }
+
     /// The transaction's snapshot state.
     pub(crate) fn core(&self) -> &TxnCore<'env> {
         &self.core
@@ -1098,6 +1111,61 @@ impl Transaction for RoTxn<'_> {
     }
 }
 
+/// A read transaction that is reset and renewed in place, as a `MDB_txn` of
+/// C is. The transaction does not move, and its memory is used again.
+///
+/// [`RoTxn::reset`] and [`InactiveTxn::renew`] do the same by value. This
+/// type is for a caller that keeps the transaction at one address, such as
+/// the C API.
+///
+/// The data map of the last snapshot is kept until the renew. So after
+/// [`Environment::set_map_size`] the old map lives until then.
+#[derive(Debug)]
+pub struct ReusableRoTxn<'env> {
+    txn: RoTxn<'env>,
+    /// Whether `txn` has a snapshot. Without one, nobody may read through it.
+    active: bool,
+}
+
+impl<'env> ReusableRoTxn<'env> {
+    /// Takes over an active transaction.
+    pub fn new(txn: RoTxn<'env>) -> ReusableRoTxn<'env> {
+        ReusableRoTxn { txn, active: true }
+    }
+
+    /// The transaction, or `None` after a reset or a failed renew.
+    #[inline]
+    pub fn txn(&self) -> Option<&RoTxn<'env>> {
+        self.active.then_some(&self.txn)
+    }
+
+    /// `mdb_txn_reset`: releases the snapshot and keeps the reader slot.
+    pub fn reset(&mut self) {
+        if self.active {
+            self.active = false;
+            self.txn.slot.reset();
+        }
+    }
+
+    /// `mdb_txn_renew`: takes the latest snapshot. It does nothing if the
+    /// transaction is active.
+    ///
+    /// It fails as [`InactiveTxn::renew`] does, and releases the reader slot
+    /// then. Every later renew fails with `MdbError::BadRslot`.
+    pub fn renew(&mut self) -> Result<()> {
+        if self.active {
+            return Ok(());
+        }
+        self.txn.core.map = self.txn.core.env.data_map();
+        let renewed = self.txn.renew_in_place(false);
+        self.active = renewed.is_ok();
+        if renewed.is_err() {
+            self.txn.slot.release();
+        }
+        renewed
+    }
+}
+
 /// A reset read transaction (`mdb_txn_reset`). It owns a reader slot but
 /// no snapshot. [`renew`](InactiveTxn::renew) it to read the latest
 /// snapshot.
@@ -1137,14 +1205,7 @@ impl<'env> InactiveTxn<'env> {
             core: TxnCore::new_read_only(self.env, dbs),
             slot,
         };
-        if let ReaderSlot::Shared { lock, index } = txn.slot {
-            if !lock.slot_is_idle_and_ours(index) {
-                // Not ours any more: do not release it on drop.
-                txn.slot = ReaderSlot::None;
-                return Err(MdbError::BadRslot.into());
-            }
-        }
-        txn.take_snapshot(Environment::read_meta_in, writer_held)?;
+        txn.renew_in_place(writer_held)?;
         Ok(txn)
     }
 
@@ -1166,6 +1227,61 @@ mod tests {
     use super::*;
     use crate::flags::{EnvironmentFlags, WriteFlags};
     use crate::format::layout::META_MAGIC;
+
+    #[test]
+    fn a_reusable_transaction_follows_the_commits() {
+        for no_lock in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let env = open(dir.path(), no_lock);
+            let mut reader = ReusableRoTxn::new(env.begin_ro_txn().unwrap());
+            for i in 0..5u32 {
+                let before = reader.txn().unwrap().id();
+                let mut txn = env.begin_rw_txn().unwrap();
+                txn.put(
+                    crate::Dbi::MAIN,
+                    b"key",
+                    &i.to_ne_bytes(),
+                    WriteFlags::empty(),
+                )
+                .unwrap();
+                txn.commit().unwrap();
+                if i == 2 {
+                    // The renew takes the new map.
+                    env.set_map_size(2 * env.map_size()).unwrap();
+                }
+                // An active transaction keeps its snapshot.
+                reader.renew().unwrap();
+                assert_eq!(reader.txn().unwrap().id(), before);
+                reader.reset();
+                reader.reset();
+                assert!(reader.txn().is_none());
+                reader.renew().unwrap();
+                let txn = reader.txn().unwrap();
+                assert_eq!(txn.id(), before + 1);
+                let value = txn.get(crate::Dbi::MAIN, b"key").unwrap();
+                assert_eq!(value, Some(&i.to_ne_bytes()[..]));
+            }
+            if no_lock {
+                continue;
+            }
+            // Another process cleared the slot. The renew must not take it,
+            // and the transaction stays unusable.
+            reader.reset();
+            let ReaderSlot::Shared { lock, index } = reader.txn.slot else {
+                panic!("no slot in the lock file");
+            };
+            lock.set_slot_txnid(index, 1);
+            for _ in 0..2 {
+                let err = reader.renew().unwrap_err();
+                assert!(
+                    matches!(err, crate::Error::Mdb(MdbError::BadRslot)),
+                    "{err}"
+                );
+                assert!(reader.txn().is_none());
+            }
+            lock.set_slot_txnid(index, !0);
+        }
+    }
 
     /// An environment with a lock file or without one (`no_lock`), after
     /// one commit (txnid 1).
