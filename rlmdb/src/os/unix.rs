@@ -991,8 +991,10 @@ impl LockMap {
         unsafe { AtomicI32::from_ptr(p) }
     }
 
+    /// The `u64` at `offset`, for a caller that uses it several times. The
+    /// offset is then checked once.
     #[inline]
-    fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
+    pub(crate) fn atomic_u64(&self, offset: usize) -> &AtomicU64 {
         let p = self.checked_ptr(offset, 8) as *mut u64;
         // SAFETY: as for atomic_u32, with 8-byte alignment.
         unsafe { AtomicU64::from_ptr(p) }

@@ -1052,8 +1052,15 @@ impl Environment {
     /// up (`RwTxn::give_up_newest`). `mti_txnid` is the older one from then
     /// on.
     pub(crate) fn current_txnid(&self, lock: &LockRegion) -> u64 {
+        self.current_txnid_in(lock.txnid_word())
+    }
+
+    /// [`Environment::current_txnid`] for a caller that asks several times.
+    /// `word` is the [`LockRegion::txnid_word`] of the lock file.
+    #[inline]
+    pub(crate) fn current_txnid_in(&self, word: &AtomicU64) -> u64 {
         match self.prev_txnid.load(Ordering::SeqCst) {
-            NO_TXNID => lock.txnid(),
+            NO_TXNID => word.load(Ordering::SeqCst),
             previous => previous,
         }
     }

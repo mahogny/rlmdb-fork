@@ -759,7 +759,6 @@ impl TxnDb {
 /// Every other slot is looked at lazily.
 pub(crate) fn init_txn_dbs(registry: &DbiRegistry, dbs: &mut Vec<TxnDb>, core_dbs: &[Db; 2]) {
     dbs.clear();
-    dbs.resize(registry.capacity(), TxnDb::UNKNOWN);
     for i in 0..CORE_DBS as usize {
         // Nobody can give the free DB another order, so only the main DB is
         // looked up.
@@ -768,7 +767,7 @@ pub(crate) fn init_txn_dbs(registry: &DbiRegistry, dbs: &mut Vec<TxnDb>, core_db
             true => DbiRegistry::comparators(&DbiSlot::default(), i, core_dbs[i].flags),
             false => DbiRegistry::comparators(&registry.read()[i], i, core_dbs[i].flags),
         };
-        dbs[i] = TxnDb {
+        dbs.push(TxnDb {
             db: core_dbs[i],
             state: if i == FREE_DBI as usize {
                 DB_VALID
@@ -780,8 +779,9 @@ pub(crate) fn init_txn_dbs(registry: &DbiRegistry, dbs: &mut Vec<TxnDb>, core_db
             key_cmp,
             dup_cmp,
             name_id: 0,
-        };
+        });
     }
+    dbs.resize(registry.capacity(), TxnDb::UNKNOWN);
 }
 
 /// Database names are C strings: arbitrary bytes without NUL. A name with
