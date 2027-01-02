@@ -478,6 +478,9 @@ Keep files under ~1500 lines; split further rather than growing a file.
 **Deferred (see "Status"): this subsection is the intended design; the
 typed layer does not exist yet and the crate root re-exports `core::*`.**
 
+This goal has changed since. The typed API will be modelled on heed but need
+not match it. `TYPED_API_NOTES.md` has the current notes.
+
 The public API **mirrors the [`heed`](https://docs.rs/heed/0.23.1) crate,
 version 0.23.1**. Code written against `heed` should compile against this
 crate with at most an import change. The names, signatures, generics and
