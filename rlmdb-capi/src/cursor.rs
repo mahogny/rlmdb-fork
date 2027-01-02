@@ -214,6 +214,43 @@ pub unsafe extern "C" fn mdb_cursor_dbi(cursor: *mut MDB_cursor) -> MDB_dbi {
     unsafe { MDB_cursor::from_ptr(cursor) }.map_or(0, MDB_cursor::dbi)
 }
 
+/// A set of cursor operations, as a bit mask. Testing whether an operation
+/// is in it is one step, however many operations it holds.
+const fn op_set(ops: &[CursorOp]) -> u32 {
+    let mut set = 0;
+    let mut i = 0;
+    while i < ops.len() {
+        set |= 1 << ops[i] as u32;
+        i += 1;
+    }
+    set
+}
+
+/// The operations for which [`writes_key`] has a rule of its own.
+const KEY_RULES: u32 = op_set(&[
+    CursorOp::Set,
+    CursorOp::GetBoth,
+    CursorOp::GetBothRange,
+    CursorOp::GetMultiple,
+    CursorOp::FirstDup,
+    CursorOp::LastDup,
+    CursorOp::PrevMultiple,
+]);
+
+/// The operations that read or need an argument, see [`read_args`].
+const ARG_RULES: u32 = op_set(&[
+    CursorOp::Set,
+    CursorOp::SetKey,
+    CursorOp::SetRange,
+    CursorOp::GetBoth,
+    CursorOp::GetBothRange,
+    CursorOp::GetMultiple,
+    CursorOp::NextMultiple,
+    CursorOp::PrevMultiple,
+    CursorOp::FirstDup,
+    CursorOp::LastDup,
+]);
+
 /// Whether C's `mdb_cursor_get` stores the key for `op`.
 ///
 /// C leaves the caller's key alone in these cases:
@@ -229,6 +266,9 @@ fn writes_key(
     was_init: impl FnOnce() -> bool,
     has_dups: impl FnOnce() -> bool,
 ) -> bool {
+    if KEY_RULES >> op as u32 & 1 == 0 {
+        return true;
+    }
     match op {
         CursorOp::Set | CursorOp::GetBoth | CursorOp::GetBothRange | CursorOp::GetMultiple => false,
         CursorOp::FirstDup | CursorOp::LastDup => !has_dups(),
@@ -256,6 +296,9 @@ unsafe fn read_args<'a>(
     key: *const MDB_val,
     data: *const MDB_val,
 ) -> Result<ReadArgs<'a>, c_int> {
+    if ARG_RULES >> op as u32 & 1 == 0 {
+        return Ok((None, None));
+    }
     match op {
         // SAFETY: per this function's contract.
         CursorOp::Set | CursorOp::SetKey | CursorOp::SetRange => Ok((unsafe { input(key) }?, None)),

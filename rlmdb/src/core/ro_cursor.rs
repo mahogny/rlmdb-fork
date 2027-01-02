@@ -20,8 +20,8 @@
 use crate::cmp::Comparator;
 use crate::consts::*;
 use crate::core::cursor::{
-    corrupted, cursor_first, cursor_get_current, cursor_last, cursor_next, cursor_next_any,
-    cursor_prev, cursor_prev_any, cursor_set, new_xcursor, next_in_page, node_read, not_found,
+    corrupted, cursor_first, cursor_get_current, cursor_last, cursor_next, cursor_next_inline,
+    cursor_prev, cursor_prev_inline, cursor_set, new_xcursor, next_in_page, node_read, not_found,
     prev_in_page, Cursor, Kv, C_DEL, C_EOF, C_INITIALIZED, C_PAST_DUPS,
 };
 use crate::core::dbi::{Dbi, TxnDb, DB_VALID};
@@ -565,7 +565,7 @@ impl<'txn> RoCursor<'txn> {
     /// stack frame.
     #[inline(never)]
     fn next_any(&mut self) -> Result<Option<Entry<'txn>>> {
-        let rc = cursor_next_any(self.txn, &mut self.mc, self.mx.as_mut(), CursorOp::Next);
+        let rc = cursor_next_inline(self.txn, &mut self.mc, self.mx.as_mut(), CursorOp::Next);
         self.finish(rc)
     }
 
@@ -582,7 +582,7 @@ impl<'txn> RoCursor<'txn> {
     /// general path. Out of line, as [`RoCursor::next_any`] is.
     #[inline(never)]
     fn prev_any(&mut self) -> Result<Option<Entry<'txn>>> {
-        let rc = cursor_prev_any(self.txn, &mut self.mc, self.mx.as_mut(), CursorOp::Prev);
+        let rc = cursor_prev_inline(self.txn, &mut self.mc, self.mx.as_mut(), CursorOp::Prev);
         self.finish(rc)
     }
 

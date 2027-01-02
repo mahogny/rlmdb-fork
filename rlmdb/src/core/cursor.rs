@@ -1262,6 +1262,18 @@ pub(crate) fn cursor_next_any<'t, const N: usize>(
     mx: Option<&mut Cursor<'t, N>>,
     op: CursorOp,
 ) -> Result<Kv<'t>> {
+    cursor_next_inline(txn, mc, mx, op)
+}
+
+/// [`cursor_next_any`], compiled into its caller. It is for a caller that
+/// is out of line itself and would only pass the result on.
+#[inline(always)]
+pub(crate) fn cursor_next_inline<'t, const N: usize>(
+    txn: &'t TxnCore<'_>,
+    mc: &mut Cursor<'t, N>,
+    mx: Option<&mut Cursor<'t, N>>,
+    op: CursorOp,
+) -> Result<Kv<'t>> {
     per_format!(mc.format, |l| cursor_next_in(txn, mc, mx, op, l))
 }
 
@@ -1316,7 +1328,11 @@ fn cursor_next_in<'t, const N: usize>(
                         // with a stale record (KNOWN_C_BUGS.md row 59).
                         reenter_dups(mc, x, leaf)?;
                     }
-                    let rc = cursor_next(txn, x, None, CursorOp::Next);
+                    // The sub-cursor has the format of its parent.
+                    let rc = match step_in_leaf(x, true, l) {
+                        Some(kv) => Ok(kv),
+                        None => cursor_next_any(txn, x, None, CursorOp::Next),
+                    };
                     if op != CursorOp::Next || !matches!(&rc, Err(e) if e.not_found()) {
                         let dup = rc?;
                         return Ok(Kv {
@@ -1385,6 +1401,18 @@ pub(crate) fn cursor_prev_any<'t, const N: usize>(
     mx: Option<&mut Cursor<'t, N>>,
     op: CursorOp,
 ) -> Result<Kv<'t>> {
+    cursor_prev_inline(txn, mc, mx, op)
+}
+
+/// [`cursor_prev_any`], compiled into its caller. It is for a caller that
+/// is out of line itself and would only pass the result on.
+#[inline(always)]
+pub(crate) fn cursor_prev_inline<'t, const N: usize>(
+    txn: &'t TxnCore<'_>,
+    mc: &mut Cursor<'t, N>,
+    mx: Option<&mut Cursor<'t, N>>,
+    op: CursorOp,
+) -> Result<Kv<'t>> {
     per_format!(mc.format, |l| cursor_prev_in(txn, mc, mx, op, l))
 }
 
@@ -1415,7 +1443,11 @@ fn cursor_prev_in<'t, const N: usize>(
                     // As in cursor_next (KNOWN_C_BUGS.md row 59).
                     reenter_dups(mc, x, leaf)?;
                 }
-                let rc = cursor_prev(txn, x, None, CursorOp::Prev);
+                // The sub-cursor has the format of its parent.
+                let rc = match step_in_leaf(x, false, l) {
+                    Some(kv) => Ok(kv),
+                    None => cursor_prev_any(txn, x, None, CursorOp::Prev),
+                };
                 if op != CursorOp::Prev || !matches!(&rc, Err(e) if e.not_found()) {
                     let dup = rc?;
                     mc.flags &= !C_EOF;
