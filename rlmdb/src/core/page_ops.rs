@@ -147,10 +147,11 @@ pub(crate) fn set_ptr(l: &Layout, p: &mut [u8], i: usize, v: usize) -> Option<()
 /// Header fields of the node at offset `off`: `(ksize, flags, dsize)`.
 #[inline]
 fn node_hdr(p: &[u8], off: usize) -> Option<(usize, u16, usize)> {
-    let lo = get_u16(p, off.checked_add(NODE_LO)?)?;
-    let hi = get_u16(p, off + NODE_HI)?;
-    let flags = get_u16(p, off + NODE_FLAGS)?;
-    let ksize = get_u16(p, off + NODE_KSIZE)?;
+    // The header is taken out at once, with one check of its bounds.
+    let header: &[u8; NODE_SIZE] = p.get(off..off.checked_add(NODE_SIZE)?)?.try_into().ok()?;
+    let field = |at: usize| u16::from_ne_bytes([header[at], header[at + 1]]);
+    let (lo, hi) = (field(NODE_LO), field(NODE_HI));
+    let (flags, ksize) = (field(NODE_FLAGS), field(NODE_KSIZE));
     Some((
         usize::from(ksize),
         flags,
@@ -266,23 +267,28 @@ pub(crate) fn insert_node(
     set_lower(l, p, lower(l, p) + 2);
 
     // Write the node.
-    put_u16(p, ofs + NODE_KSIZE, key.len() as u16);
     let (word, flags) = match body {
         NodeBody::Branch(pgno) => (pgno as u32, (pgno >> 32) as u16),
         NodeBody::Inline(d) => (d.len() as u32, flags),
         NodeBody::Reserve(size) => (size as u32, flags),
         NodeBody::Overflow { size, .. } => (size as u32, flags | F_BIGDATA),
     };
-    put_u16(p, ofs + NODE_LO, word as u16);
-    put_u16(p, ofs + NODE_HI, (word >> 16) as u16);
-    put_u16(p, ofs + NODE_FLAGS, flags);
-    let k = ofs + NODE_SIZE;
-    p.get_mut(k..k + key.len())?.copy_from_slice(key);
-    let d = ofs + l.node_data_offset(key.len());
+    // The node is taken out of the page at once, with one check of its
+    // bounds.
+    let node = p.get_mut(ofs..ofs + node_size)?;
+    let header: &mut [u8; NODE_SIZE] = node.first_chunk_mut()?;
+    let mut field = |at: usize, v: u16| header[at..at + 2].copy_from_slice(&v.to_ne_bytes());
+    field(NODE_LO, word as u16);
+    field(NODE_HI, (word >> 16) as u16);
+    field(NODE_FLAGS, flags);
+    field(NODE_KSIZE, key.len() as u16);
+    node.get_mut(NODE_SIZE..NODE_SIZE + key.len())?
+        .copy_from_slice(key);
+    let d = l.node_data_offset(key.len());
     match body {
         NodeBody::Branch(_) | NodeBody::Reserve(_) => {}
-        NodeBody::Inline(bytes) => p.get_mut(d..d + bytes.len())?.copy_from_slice(bytes),
-        NodeBody::Overflow { r, .. } => l.write_overflow_ref(p.get_mut(d..)?, r)?,
+        NodeBody::Inline(bytes) => node.get_mut(d..d + bytes.len())?.copy_from_slice(bytes),
+        NodeBody::Overflow { r, .. } => l.write_overflow_ref(node.get_mut(d..)?, r)?,
     }
     Some(ofs)
 }
@@ -387,15 +393,16 @@ pub(crate) fn delete_node(l: &Layout, p: &mut [u8], indx: usize, ksize: usize) -
     // `as u16` truncates as C does.
     let first = l.ptrs_offset();
     let ptrs = p.get_mut(first..first + 2 * numkeys)?;
-    let below = node_ofs - l.ptr_base;
-    let mut j = 0;
-    for i in 0..numkeys {
-        if i != indx {
-            let v = usize::from(u16::from_ne_bytes([ptrs[2 * i], ptrs[2 * i + 1]]));
-            let v = if v < below { v + sz } else { v };
-            ptrs[2 * j..2 * j + 2].copy_from_slice(&(v as u16).to_ne_bytes());
-            j += 1;
-        }
+    let below = (node_ofs - l.ptr_base) as u16;
+    ptrs.copy_within(2 * (indx + 1).., 2 * indx);
+    for ptr in ptrs[..2 * (numkeys - 1)].chunks_exact_mut(2) {
+        let v = u16::from_ne_bytes([ptr[0], ptr[1]]);
+        let v = if v < below {
+            v.wrapping_add(sz as u16)
+        } else {
+            v
+        };
+        ptr.copy_from_slice(&v.to_ne_bytes());
     }
     let base = upper(l, p);
     if base > node_ofs || node_ofs + sz > p.len() {
